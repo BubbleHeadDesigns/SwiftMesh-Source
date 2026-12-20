@@ -27,7 +27,7 @@ root_files = (
     "LICENSE", "project.yml", ".gitignore", "ARCHITECTURE.md", "BUILDING.md",
     "CHANGELOG.md", "CONTRIBUTING.md", "PRIVACY.md", "README.md",
     "RELEASE_PROVENANCE.md", "SECURITY.md", "TESTING.md",
-    "THIRD_PARTY_NOTICES.md", "TRADEMARKS.md",
+    "THIRD_PARTY_NOTICES.md", "TRADEMARKS.md", "SOURCES.md",
 )
 for name in root_files:
     if not (src / name).is_file():

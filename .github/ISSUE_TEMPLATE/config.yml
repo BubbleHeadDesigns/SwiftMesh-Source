@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security concern privately
-    url: https://github.com/BubbleHeadDesigns/SwiftMesh/blob/main/SECURITY.md
+    url: https://github.com/BubbleHeadDesigns/SwiftMesh-Source/blob/main/SECURITY.md
     about: Read the private reporting instructions. Keep sensitive details out of issues.
   - name: Ask a question
-    url: https://github.com/BubbleHeadDesigns/SwiftMesh/discussions
+    url: https://github.com/BubbleHeadDesigns/SwiftMesh-Source/discussions
     about: Get help with setup or compare radio configurations using invented examples.

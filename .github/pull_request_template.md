@@ -13,7 +13,7 @@ List the platform, toolchain, commands, results, failures and skipped checks. Di
 
 ## Before requesting review
 
-- [ ] I discussed this change with the maintainer and read the [contribution guide](https://github.com/BubbleHeadDesigns/SwiftMesh/blob/main/CONTRIBUTING.md).
+- [ ] I discussed this change with the maintainer and read the [contribution guide](https://github.com/BubbleHeadDesigns/SwiftMesh-Source/blob/main/CONTRIBUTING.md).
 - [ ] I removed personal identifiers, credentials, actual messages, coordinates, private logs and local signing settings from the patch and attachments.
 - [ ] I can submit this work under GPL-3.0-only and identified all third-party material, sources, notices and any build steps.
 
