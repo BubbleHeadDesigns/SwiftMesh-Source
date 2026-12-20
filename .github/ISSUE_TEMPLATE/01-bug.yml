@@ -1,0 +1,58 @@
+name: Bug report
+description: Describe a reproducible SwiftMesh problem using synthetic data.
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This report is public.** If messages, keys, locations or radio control could be exposed, stop here and email [security@bubbleheaddesigns.com](mailto:security@bubbleheaddesigns.com) privately. Keep secrets out of the title too.
+  - type: input
+    id: version
+    attributes:
+      label: SwiftMesh version and build
+      placeholder: "1.0.2 (40)"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Affected platform
+      multiple: true
+      options:
+        - iPhone
+        - iPad
+        - Mac
+        - Apple Watch
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS version and connection
+      description: Include Bluetooth, Wi-Fi, USB serial or simulation and firmware version if known. Omit device identifiers.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the starting state, what you tapped or clicked, and how often it happens. Use invented names.
+      placeholder: |
+        1. Open a simulated channel with five unread messages.
+        2. Tap the down arrow, then return to the channel list.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Expected and observed results
+      description: Describe what should have happened and what you saw instead. Mention whether simulation behaves differently if you tried it.
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: Privacy check
+      options:
+        - label: I excluded keys, tokens, backups, real messages, radio identifiers, QR codes, exact locations and unredacted logs.
+          required: true

@@ -37,6 +37,8 @@ For general questions, email [support@bubbleheaddesigns.com](mailto:support@bubb
 
 ## About this source
 
+[Find the source for your version](SOURCES.md) and verify the download.
+
 This snapshot covers [1.0.2 build 40](CHANGELOG.md). See [release provenance](RELEASE_PROVENANCE.md) for the build comparison, source preparation changes and limits of validation. [Contributing](CONTRIBUTING.md) describes how to report problems and prepare a patch.
 
 Copyright © 2026 BubbleHead Designs. SwiftMesh is independently developed with assistance from Claude and OpenAI Codex.
