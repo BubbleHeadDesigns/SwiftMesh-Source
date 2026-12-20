@@ -1,0 +1,169 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "CFBundleDisplayName" : {
+      "comment" : "Bundle display name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "SwiftMesh"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh"
+          }
+        }
+      }
+    },
+    "CFBundleName" : {
+      "comment" : "Bundle name",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "SwiftMesh"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh"
+          }
+        }
+      }
+    },
+    "NSBluetoothAlwaysUsageDescription" : {
+      "comment" : "Privacy - Bluetooth Always Usage Description",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SwiftMesh uses Bluetooth to connect to your MeshCore node."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh usa Bluetooth para conectarse a tu nodo MeshCore."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh utilise le Bluetooth pour se connecter à votre nœud MeshCore."
+          }
+        }
+      }
+    },
+    "NSCameraUsageDescription" : {
+      "comment" : "Privacy - Camera Usage Description",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SwiftMesh uses the camera to scan contact and channel QR codes."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh usa la cámara para escanear códigos QR de contactos y canales."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh utilise l’appareil photo pour scanner les codes QR de contacts et de canaux."
+          }
+        }
+      }
+    },
+    "NSFaceIDUsageDescription" : {
+      "comment" : "Privacy - Face ID Usage Description",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SwiftMesh uses Face ID to unlock the app when App Lock is turned on."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh usa Face ID para desbloquear la app cuando el bloqueo de la app está activado."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh utilise Face ID pour déverrouiller l’app lorsque le verrouillage de l’app est activé."
+          }
+        }
+      }
+    },
+    "NSLocalNetworkUsageDescription" : {
+      "comment" : "Privacy - Local Network Usage Description",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SwiftMesh connects to devices on your local network only when you turn them on: Wi-Fi MeshCore nodes, an MQTT broker, or ATAK/TAK Server for the TAK Gateway."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh se conecta a dispositivos de tu red local solo cuando tú lo activas: nodos MeshCore por Wi-Fi, un broker MQTT o ATAK/TAK Server para la pasarela TAK."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh se connecte aux appareils de votre réseau local uniquement lorsque vous l’activez : nœuds MeshCore en Wi-Fi, un Broker MQTT ou ATAK/TAK Server pour la passerelle TAK."
+          }
+        }
+      }
+    },
+    "NSLocationWhenInUseUsageDescription" : {
+      "comment" : "Privacy - Location When In Use Usage Description",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "SwiftMesh uses your location to share it with the mesh, to analyze line-of-sight to other nodes, and to map coverage while wardriving, only when you turn one of these on."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh usa tu ubicación para compartirla con la malla, analizar la línea de visión hacia otros nodos y mapear la cobertura durante el wardriving, solo cuando activas alguna de estas funciones."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "machine_translated",
+            "value" : "SwiftMesh utilise votre position pour la partager avec le maillage, analyser la ligne de vue vers d’autres nœuds et cartographier la couverture pendant le wardriving, uniquement lorsque vous activez l’une de ces fonctions."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.3"
+}
