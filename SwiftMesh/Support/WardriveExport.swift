@@ -14,7 +14,7 @@ import CoreTransferable
 import UniformTypeIdentifiers
 
 enum WardriveExportFormat: String, CaseIterable, Identifiable, Sendable {
-    case csv, geoJSON, kml
+    case csv, geoJSON, kml, gpx
 
     var id: String { rawValue }
 
@@ -23,6 +23,7 @@ enum WardriveExportFormat: String, CaseIterable, Identifiable, Sendable {
         case .csv: "CSV"
         case .geoJSON: "GeoJSON"
         case .kml: "KML (Google Earth)"
+        case .gpx: "GPX"
         }
     }
 
@@ -31,6 +32,7 @@ enum WardriveExportFormat: String, CaseIterable, Identifiable, Sendable {
         case .csv: "csv"
         case .geoJSON: "geojson"
         case .kml: "kml"
+        case .gpx: "gpx"
         }
     }
 
@@ -38,6 +40,7 @@ enum WardriveExportFormat: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .csv: .commaSeparatedText
         case .geoJSON: UTType(filenameExtension: "geojson") ?? .json
+        case .gpx: UTType(filenameExtension: "gpx") ?? .xml
         case .kml: UTType(filenameExtension: "kml") ?? .xml
         }
     }
@@ -63,6 +66,10 @@ enum WardriveExport {
         case .csv: csv(samples)
         case .geoJSON: geoJSON(samples)
         case .kml: kml(samples)
+        case .gpx:
+            GPXWriter.document(waypoints: [], track: samples.filter(\.isValidSurveyPoint).map {
+                GPXTrackPoint(latitude: $0.latitude, longitude: $0.longitude, recordedAt: $0.timestamp)
+            })
         }
     }
 
@@ -80,8 +87,8 @@ enum WardriveExport {
     // MARK: CSV
 
     static func csv(_ samples: [WardriveSample]) -> String {
-        var lines = ["timestamp,latitude,longitude,accuracy_m,answered,node_key,node_type,local_snr,local_rssi,remote_snr,noise_floor,band"]
-        for sample in samples {
+        var lines = ["timestamp,latitude,longitude,accuracy_m,answered,node_key,node_type,local_snr,local_rssi,remote_snr,noise_floor,band,survey_id,scan_id"]
+        for sample in samples where sample.isValidSurveyPoint {
             let fields: [String] = [
                 sample.timestamp.formatted(timestampFormat),
                 String(format: "%.6f", sample.latitude),
@@ -94,7 +101,8 @@ enum WardriveExport {
                 sample.localRSSI.map(String.init) ?? "",
                 sample.remoteSNR.map { String(format: "%.2f", $0) } ?? "",
                 sample.noiseFloor.map(String.init) ?? "",
-                band(for: sample).rawValue
+                band(for: sample).rawValue,
+                sample.surveyID?.uuidString ?? "", sample.scanID?.uuidString ?? ""
             ]
             // Every field is a number, hex, ISO date or a fixed word, so no
             // value can contain a comma, quote or newline needing escapes.
@@ -106,13 +114,15 @@ enum WardriveExport {
     // MARK: GeoJSON
 
     static func geoJSON(_ samples: [WardriveSample]) -> String {
-        let features: [[String: Any]] = samples.map { sample in
+        let features: [[String: Any]] = samples.filter(\.isValidSurveyPoint).map { sample in
             var properties: [String: Any] = [
                 "timestamp": sample.timestamp.formatted(timestampFormat),
                 "accuracy_m": sample.horizontalAccuracy,
                 "answered": !sample.isDrop,
                 "band": band(for: sample).rawValue
             ]
+            if let survey = sample.surveyID { properties["survey_id"] = survey.uuidString }
+            if let scan = sample.scanID { properties["scan_id"] = scan.uuidString }
             if let key = sample.nodeKeyHex { properties["node_key"] = key.uppercased() }
             if sample.nodeType != nil { properties["node_type"] = nodeTypeName(sample.nodeType) }
             if let value = sample.localSNR { properties["local_snr"] = value }
@@ -155,11 +165,11 @@ enum WardriveExport {
         for band in [Band.strong, .workable, .marginal, .noAnswer] {
             out += """
             <Style id="\(styleID(band))"><IconStyle><color>\(kmlColors[band] ?? "ffffffff")</color><scale>0.6</scale>\
-            <Icon><href>http://maps.google.com/mapfiles/kml/shapes/shaded_dot.png</href></Icon></IconStyle></Style>
+            </IconStyle></Style>
 
             """
         }
-        for sample in samples {
+        for sample in samples where sample.isValidSurveyPoint {
             let band = band(for: sample)
             let name = sample.nodeKeyHex.map { String($0.uppercased().prefix(2)) } ?? "No answer"
             var details = [band.rawValue.capitalized]
@@ -194,10 +204,11 @@ enum WardriveExport {
 struct WardriveExportFile: Transferable {
     let samples: [WardriveSample]
     let format: WardriveExportFormat
+    private let exportID = UUID()
 
     var fileName: String {
         let day = Date.now.formatted(.iso8601.year().month().day())
-        return "SwiftMesh-wardrive-\(day).\(format.fileExtension)"
+        return "SwiftMesh-wardrive-\(day)-\(exportID).\(format.fileExtension)"
     }
 
     static var transferRepresentation: some TransferRepresentation {
@@ -205,6 +216,8 @@ struct WardriveExportFile: Transferable {
             .exportingCondition { $0.format == .csv }
         FileRepresentation(exportedContentType: WardriveExportFormat.geoJSON.contentType) { try $0.write() }
             .exportingCondition { $0.format == .geoJSON }
+        FileRepresentation(exportedContentType: WardriveExportFormat.gpx.contentType) { try $0.write() }
+            .exportingCondition { $0.format == .gpx }
         FileRepresentation(exportedContentType: WardriveExportFormat.kml.contentType) { try $0.write() }
             .exportingCondition { $0.format == .kml }
     }

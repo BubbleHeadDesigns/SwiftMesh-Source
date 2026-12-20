@@ -103,6 +103,10 @@ struct DiagnosticsView: View {
                                 }
                             }
                         }
+                        // Two buttons in one Form row: without a style, a
+                        // tap anywhere in the row ran both, so Refresh Stats
+                        // also started Live Monitor.
+                        .buttonStyle(.borderless)
                         if let battery = diagnostics.battery {
                             LabeledContent("Battery", value: "\(battery.level) mV")
                         }
@@ -147,17 +151,19 @@ struct DiagnosticsView: View {
                         Text("For a sensor with GPS (v1.19+): also send its position when it has moved this far. Applies the next time push is turned on.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        if let selectedContact {
-                            LabeledContent("Node", value: selectedContact.advertisedName)
-                            if diagnostics.telemetryPushEnabled {
-                                Button("Disable Telemetry Push", role: .destructive) {
-                                    Task { await diagnostics.disableTelemetryPush() }
-                                }
-                            } else {
-                                Button("Enable Telemetry Push") {
-                                    Task { await diagnostics.enableTelemetryPush(for: selectedContact) }
-                                }
+                        if diagnostics.telemetryPushEnabled {
+                            if let date = diagnostics.telemetryExpiresAt {
+                                LabeledContent("Confirmed until", value: date.formatted(date: .abbreviated, time: .standard))
                             }
+                            Button("Disable Telemetry Push", role: .destructive) {
+                                Task { await diagnostics.disableTelemetryPush() }
+                            }
+                        } else if let selectedContact {
+                            LabeledContent("Node", value: selectedContact.advertisedName)
+                            Button("Enable Telemetry Push") {
+                                Task { await diagnostics.enableTelemetryPush(for: selectedContact) }
+                            }
+                            .disabled(diagnostics.telemetryBusy)
                         } else {
                             Text("Select a sensor or repeater under Tools > Ping / Trace to enable push telemetry.")
                                 .foregroundStyle(.secondary)
@@ -224,6 +230,12 @@ struct DiagnosticsView: View {
                     }
 
                     Section("Channel", symbol: "waveform", tint: .blue) {
+                        NavigationLink("Airtime Calculator") {
+                            AirtimeView(radio: connection.selfInfo)
+                        }
+                        NavigationLink("Link Budget") {
+                            LinkBudgetView(radioPower: connection.selfInfo.map { Int($0.txPower) })
+                        }
                         NavigationLink("Spectrum") {
                             SpectrumView(diagnostics: diagnostics)
                         }
@@ -331,6 +343,7 @@ struct DiagnosticsView: View {
             // The Dashboard uses the full width for its card grid.
             .readableContentWidth(group == .overview ? 1_100 : 720)
             .navigationTitle("Diagnostics")
+            .connectionMenuToolbar()
             #if os(iOS)
             // See ChatsListView's identical fix — this NavigationStack sits
             // below the custom ConnectionStatusBar, so large-title mode

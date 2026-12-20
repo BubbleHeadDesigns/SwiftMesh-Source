@@ -189,8 +189,29 @@ public enum WidgetSnapshotStore {
     public static let liveActivitiesEnabledKey = "statusSurfaceLiveActivitiesEnabled"
     public static let dynamicIslandEnabledKey = "statusSurfaceDynamicIslandEnabled"
 
-    private static var containerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID)
+    private static var containerURL: URL? { sharedContainerURL }
+
+    /// Where the app leaves what Siri, Shortcuts and the widgets read when
+    /// it isn't running: the App Group container where there is one
+    /// (iPhone, iPad, the widget extension), else the app's own Application
+    /// Support folder. The Mac app has no App Group, and without this
+    /// fallback a shortcut run there before the app had published its lists
+    /// couldn't resolve a radio or conversation at all.
+    public static var sharedContainerURL: URL? {
+        // Not "if the group container exists": macOS hands back a Group
+        // Containers path even to an app without the entitlement, and
+        // writes there fail silently under the sandbox.
+        #if !os(macOS)
+        if let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
+            return group
+        }
+        #endif
+        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let dir = support.appendingPathComponent("SwiftMesh", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
     }
 
     private static var appGroupDefaults: UserDefaults? {

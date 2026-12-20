@@ -10,6 +10,8 @@ struct ChatThreadView: View {
     @Environment(WatchConnectivityClient.self) private var client
     @Environment(WatchLocation.self) private var location
     @State private var isLocating = false
+    @State private var confirmingShareLocation = false
+    @AppStorage(WatchSettings.sendLocationWithMessagesKey) private var sendLocationWithMessages = false
     @State private var locationFailed = false
     @State private var messages: [WatchMessage] = []
     @State private var draft = ""
@@ -51,6 +53,8 @@ struct ChatThreadView: View {
                     .listRowBackground(Color.clear)
                 }
                 composer
+                Color.clear
+                    .frame(height: 1)
                     .id("composer")
                     .listRowBackground(Color.clear)
             }
@@ -63,48 +67,65 @@ struct ChatThreadView: View {
         .onAppear { client.markRead(threadKey: chat.threadKey) }
     }
 
+    /// Each control is its own list row. They used to share one row, and a
+    /// List fires every button in a row on a tap anywhere in it: tapping the
+    /// text field or Send also ran Share My Location, so every message from
+    /// the watch was followed by the wearer's exact position, and the text
+    /// field's input sheet (with dictation) never got the tap.
     @ViewBuilder
     private var composer: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if !quickReplies.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(quickReplies, id: \.self) { reply in
-                            Button(reply) { send(reply) }
-                                .font(.caption)
-                                .buttonStyle(.bordered)
-                                .disabled(isSending)
-                        }
+        if !quickReplies.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(quickReplies, id: \.self) { reply in
+                        Button(reply) { send(reply) }
+                            .font(.caption)
+                            .buttonStyle(.bordered)
+                            .disabled(isSending)
                     }
                 }
             }
-            HStack {
-                TextField("Message", text: $draft)
-                    .onSubmit { send(draft) }
-                Button {
-                    send(draft)
-                } label: {
-                    Image(systemName: isSending ? "hourglass" : "arrow.up.circle.fill")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Send")
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isSending)
-            }
+            .listRowBackground(Color.clear)
+        }
+        // Tapping the field opens the system input sheet: dictation,
+        // Scribble or the keyboard, whichever the watch offers.
+        TextField("Message", text: $draft)
+            .onSubmit { send(draft) }
+            .submitLabel(.send)
+        if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             Button {
-                Task { await shareLocation() }
+                send(draft)
             } label: {
-                Label(isLocating ? "Finding location…" : "Share My Location", systemImage: "location.fill")
-                    .font(.caption)
+                Label(isSending ? "Sending…" : "Send", systemImage: isSending ? "hourglass" : "arrow.up.circle.fill")
             }
-            .disabled(isSending || isLocating)
-            if locationFailed {
-                Text(location.isDenied ? "Location is off for SwiftMesh. Turn it on in the Watch's Settings." : "Couldn't get a location fix. Try again outside.")
-                    .font(.caption2).foregroundStyle(.red)
-            }
-            if sendFailed {
-                Text("Not sent. Check that your iPhone is nearby and connected.")
-                    .font(.caption2).foregroundStyle(.red)
-            }
+            .disabled(isSending)
+        }
+        if sendFailed {
+            Text("Not sent. Check that your iPhone is nearby and connected.")
+                .font(.caption2).foregroundStyle(.red)
+                .listRowBackground(Color.clear)
+        }
+        Button {
+            confirmingShareLocation = true
+        } label: {
+            Label(isLocating ? "Finding location…" : "Share My Location", systemImage: "location.fill")
+                .font(.caption)
+        }
+        .disabled(isSending || isLocating)
+        // Your exact position, and on a channel everyone on it can read it:
+        // never on a single tap.
+        .confirmationDialog(
+            chat.isChannel == true ? "Send your exact location to everyone on \(chat.title)?" : "Send your exact location to \(chat.title)?",
+            isPresented: $confirmingShareLocation,
+            titleVisibility: .visible
+        ) {
+            Button("Share Location") { Task { await shareLocation() } }
+            Button("Cancel", role: .cancel) {}
+        }
+        if locationFailed {
+            Text(location.isDenied ? "Location is off for SwiftMesh. Turn it on in the Watch's Settings." : "Couldn't get a location fix. Try again outside.")
+                .font(.caption2).foregroundStyle(.red)
+                .listRowBackground(Color.clear)
         }
     }
 
@@ -129,23 +150,32 @@ struct ChatThreadView: View {
         if result.isLive, result.messages.contains(where: { !$0.isOutgoing }) { client.markRead(threadKey: chat.threadKey) }
     }
 
-    private func send(_ raw: String) {
+    /// `followWithLocation` is false for the location message itself, so it
+    /// never triggers another one.
+    private func send(_ raw: String, followWithLocation: Bool = true) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSending else { return }
         isSending = true
         sendFailed = false
         Task {
+            var accepted = false
             switch await client.send(text: text, threadKey: chat.threadKey) {
             case .sent:
                 if text == draft.trimmingCharacters(in: .whitespacesAndNewlines) { draft = "" }
+                accepted = true
                 await load()
             case .queued:
                 if text == draft.trimmingCharacters(in: .whitespacesAndNewlines) { draft = "" }
+                accepted = true
                 queued.append(WatchMessage(id: "queued-\(UUID().uuidString)", text: text, isOutgoing: true, timestamp: .now, delivery: .queued))
             case .failed:
                 sendFailed = true
             }
             isSending = false
+            // Opt-in (Status > Settings, off by default).
+            if accepted, followWithLocation, sendLocationWithMessages {
+                await shareLocation()
+            }
         }
     }
 
@@ -158,7 +188,7 @@ struct ChatThreadView: View {
             locationFailed = true
             return
         }
-        send(WatchCompass.locationMessage(latitude: fix.latitude, longitude: fix.longitude))
+        send(WatchCompass.locationMessage(latitude: fix.latitude, longitude: fix.longitude), followWithLocation: false)
     }
 
     private func retry(_ message: WatchMessage) async {

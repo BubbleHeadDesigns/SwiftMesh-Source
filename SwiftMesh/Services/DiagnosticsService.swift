@@ -53,6 +53,13 @@ final class DiagnosticsService {
     /// map's live traffic overlay.
     private(set) var recentTraffic: [LiveTraffic.Packet] = []
     private static let recentTrafficCapacity = 1000
+    /// A clear can split a 250 ms RX batch. Preserve those entries for
+    /// diagnostics and the uplink, but hide the pre-clear portion on the map.
+    private var mapClearedThrough = 0
+    var mapTraffic: [LiveTraffic.Packet] {
+        let visible = max(0, rxPacketCount - mapClearedThrough)
+        return visible >= recentTraffic.count ? recentTraffic : Array(recentTraffic.suffix(visible))
+    }
     private(set) var coreStats: CoreStats?
     private(set) var radioStats: RadioStats?
     private(set) var packetStats: PacketStats?
@@ -76,6 +83,9 @@ final class DiagnosticsService {
     private(set) var telemetryPushEnabled = false
     private(set) var telemetryPushStatus: String?
     private(set) var telemetryPushNeedsAttention = false
+    private(set) var telemetryExpiresAt: Date?
+    private var expiryTask: Task<Void, Never>?
+    private(set) var telemetryBusy = false
     private(set) var lastPushedTelemetry: TelemetryResponse?
     /// Set by DeviceServices: every telemetry and status reply, for the
     /// telemetry history (TelemetryHistoryStore).
@@ -97,6 +107,7 @@ final class DiagnosticsService {
     /// the RX log.
     private(set) var eventLog: [String] = []
 
+    weak var routeConnection: DeviceConnection?
     private var session: MeshCoreSession?
     private var eventsTask: Task<Void, Never>?
     private var eventLogStore: PersistentLogStore?
@@ -107,6 +118,7 @@ final class DiagnosticsService {
     private var pendingRxLog: [ParsedRxLogData] = []
 
     func attach(session: MeshCoreSession, deviceProfileID: String) {
+        clearLiveTelemetry()
         self.session = session
         attachedProfileID = deviceProfileID
         loadTelemetryIntentIfNeeded(for: deviceProfileID)
@@ -127,7 +139,7 @@ final class DiagnosticsService {
         eventsTask = Task { [weak self] in
             let stream = await session.events()
             for await event in stream {
-                guard let self else { return }
+                guard let self, !Task.isCancelled, self.session === session else { return }
                 self.record(event)
             }
         }
@@ -135,8 +147,9 @@ final class DiagnosticsService {
         telemetryFailureTask = Task { [weak self] in
             let failures = await session.telemetrySubscriptionFailures
             for await failure in failures {
-                guard let self else { return }
-                guard self.telemetryPushEnabled else { continue }
+                guard let self, !Task.isCancelled, self.session === session else { return }
+                guard self.telemetryPushEnabled,
+                      self.telemetryPushPublicKey?.prefix(6) == failure.publicKeyPrefix else { continue }
                 self.telemetryPushNeedsAttention = true
                 self.telemetryPushStatus = "Telemetry push renewal failed: \(failure.message). Reconnect or disable and re-enable push."
             }
@@ -145,11 +158,14 @@ final class DiagnosticsService {
     }
 
     func detach() {
+        session = nil
+        attachedProfileID = nil
+        clearLiveTelemetry()
+        // The next explicit connect must reload saved telemetry preferences.
+        didLoadTelemetryIntent = false
         eventsTask?.cancel()
         eventsTask = nil
         flushPendingLogs()
-        logFlushTask?.cancel()
-        logFlushTask = nil
         stopRadioMonitoring()
         telemetryReattachTask?.cancel()
         telemetryReattachTask = nil
@@ -169,8 +185,10 @@ final class DiagnosticsService {
         eventLog = Array((lines + eventLog).suffix(Self.eventLogCapacity))
     }
 
-    private func record(_ event: MeshEvent) {
-        if case let .telemetryResponse(response) = event, response.isPush {
+    func record(_ event: MeshEvent) {
+        if case let .telemetryResponse(response) = event, response.isPush,
+           telemetryPushEnabled, telemetryPushPublicKey?.prefix(6) == response.publicKeyPrefix,
+           Self.shouldDisplayPush(response, after: lastPushedTelemetry, now: .now) {
             lastPushedTelemetry = response
         }
         if let profileID = attachedProfileID {
@@ -185,7 +203,13 @@ final class DiagnosticsService {
         if case let .rxLogData(entry) = event {
             pendingRxLog.append(entry)
         }
-        scheduleLogFlush()
+        // A continuous burst can outrun the timer. Flush complete chunks
+        // so counts, adverts and persistent log lines all survive.
+        if pendingEventLines.count >= Self.eventLogCapacity {
+            flushPendingLogs()
+        } else {
+            scheduleLogFlush()
+        }
     }
 
     /// Meshes can generate a burst of packets in a few milliseconds. Batch
@@ -196,11 +220,13 @@ final class DiagnosticsService {
         logFlushTask = Task { [weak self] in
             try? await Task.sleep(for: Self.logFlushInterval)
             guard !Task.isCancelled else { return }
+            self?.logFlushTask = nil
             self?.flushPendingLogs()
         }
     }
 
     private func flushPendingLogs() {
+        logFlushTask?.cancel()
         logFlushTask = nil
         let lines = pendingEventLines
         let rxEntries = pendingRxLog
@@ -251,16 +277,20 @@ final class DiagnosticsService {
 
     /// Clears the map's live traffic lines.
     func clearRecentTraffic() {
+        mapClearedThrough = rxPacketCount + pendingRxLog.count
         recentTraffic.removeAll()
     }
 
     func clearEventLog() {
+        logFlushTask?.cancel()
+        logFlushTask = nil
         eventLog.removeAll()
         rxLog.removeAll()
         rxReceiveTimes.removeAll()
         recentTraffic.removeAll()
         pendingEventLines.removeAll()
         pendingRxLog.removeAll()
+        mapClearedThrough = 0
     }
 
     /// A local quality estimate from the bounded RX buffer. It intentionally
@@ -414,7 +444,47 @@ final class DiagnosticsService {
         return meters > 0 ? meters : nil
     }
 
+    static func shouldDisplayPush(_ response: TelemetryResponse, after previous: TelemetryResponse?, now: Date) -> Bool {
+        guard let date = response.timestamp, date <= now,
+              now.timeIntervalSince(date) <= TelemetryHistoryStore.retention else { return false }
+        return date >= (previous?.timestamp ?? .distantPast)
+    }
+
+    private func clearLiveTelemetry() {
+        expiryTask?.cancel()
+        expiryTask = nil
+        telemetryExpiresAt = nil
+        lastPushedTelemetry = nil
+    }
+
+    /// Consult the session's locally confirmed lease. This sends no radio requests.
+    private func watchExpiry(_ subscription: TelemetrySubscription, session: MeshCoreSession, key: Data) {
+        expiryTask?.cancel()
+        telemetryExpiresAt = subscription.expiresAt
+        expiryTask = Task { [weak self] in
+            var deadline = subscription.expiresAt
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) }
+                catch { return }
+                let latest = await session.telemetryExpiry(for: key)
+                guard let self, !Task.isCancelled, self.session === session,
+                      self.telemetryPushPublicKey == key else { return }
+                guard let latest, latest > Date.now else {
+                    self.lastPushedTelemetry = nil
+                    self.telemetryPushNeedsAttention = true
+                    self.telemetryPushStatus = "Push subscription expired. Disable and re-enable push to retry."
+                    return
+                }
+                deadline = latest
+                self.telemetryExpiresAt = latest
+            }
+        }
+    }
+
     func enableTelemetryPush(for contact: PersistedContact) async {
+        guard !telemetryBusy, !telemetryPushEnabled else { return }
+        telemetryBusy = true
+        defer { telemetryBusy = false }
         guard let session, let publicKey = Data(hexString: contact.publicKeyHex) else {
             telemetryPushStatus = "The selected contact has no valid public key."
             return
@@ -422,13 +492,19 @@ final class DiagnosticsService {
         telemetryPushStatus = "Reading the sensor's current telemetry…"
         telemetryPushNeedsAttention = false
         do {
-            let current = try await session.requestTelemetry(from: publicKey)
+            let current = try await RouteObservation.query(routeConnection, session, contact) {
+                try await session.requestTelemetry(from: publicKey, evidence: $0)
+            }
+            guard self.session === session else { return }
             let target: TelemetryPushDeltas.Target = contact.typeRawValue == ContactType.repeater.rawValue ? .repeater : .sensor
             let minDeltas = TelemetryPushDeltas.encode(current.dataPoints, target: target, movementMeters: telemetryPushMovementMeters)
             guard minDeltas.count >= 3 else {
                 throw MeshCoreError.parseError("The sensor did not provide enough LPP fields to create a safe subscription.")
             }
             let subscription = try await session.subscribeTelemetry(from: publicKey, minDeltas: minDeltas)
+            guard self.session === session else { return }
+            clearLiveTelemetry()
+            watchExpiry(subscription, session: session, key: publicKey)
             telemetryPushPublicKey = publicKey
             telemetryPushMinDeltas = minDeltas
             telemetryPushEnabled = true
@@ -438,6 +514,7 @@ final class DiagnosticsService {
                 "Subscribed; renewing before timeout (scope: \($0))."
             } ?? "Subscribed; renewing before timeout."
         } catch {
+            guard self.session === session else { return }
             telemetryPushEnabled = false
             telemetryPushNeedsAttention = true
             telemetryPushStatus = "Telemetry push unavailable: \(error.localizedDescription)"
@@ -445,32 +522,38 @@ final class DiagnosticsService {
     }
 
     func disableTelemetryPush() async {
+        guard !telemetryBusy else { return }
+        telemetryBusy = true
+        defer { telemetryBusy = false }
         telemetryReattachTask?.cancel()
         telemetryReattachTask = nil
-        guard let session, let publicKey = telemetryPushPublicKey else {
-            telemetryPushEnabled = false
-            telemetryPushStatus = "Telemetry push disabled."
-            telemetryPushNeedsAttention = false
-            return
-        }
-        do {
-            try await session.unsubscribeTelemetry(from: publicKey)
-            telemetryPushStatus = "Telemetry push unsubscribed."
-        } catch {
-            telemetryPushNeedsAttention = true
-            telemetryPushStatus = "Unsubscribe failed: \(error.localizedDescription)"
-        }
-        telemetryPushEnabled = false
+        let key = telemetryPushPublicKey
+        clearLiveTelemetry()
         telemetryPushPublicKey = nil
         telemetryPushMinDeltas = nil
+        telemetryPushEnabled = false
         removeTelemetryIntent()
-        if telemetryPushStatus == "Telemetry push unsubscribed." {
-            telemetryPushNeedsAttention = false
+        telemetryPushNeedsAttention = false
+        telemetryPushStatus = "Telemetry push disabled."
+        guard let session, let key else { return }
+        do {
+            try await session.unsubscribeTelemetry(from: key)
+            guard self.session === session else { return }
+            telemetryPushStatus = "Telemetry push unsubscribed."
+        } catch {
+            guard self.session === session else { return }
+            telemetryPushNeedsAttention = true
+            telemetryPushStatus = "Local push stopped. The sensor may still transmit until expiry. \(error.localizedDescription)"
         }
     }
 
     private func loadTelemetryIntentIfNeeded(for deviceProfileID: String) {
         guard !didLoadTelemetryIntent || telemetryProfileID != deviceProfileID else { return }
+        telemetryPushEnabled = false
+        telemetryPushPublicKey = nil
+        telemetryPushMinDeltas = nil
+        telemetryPushStatus = nil
+        telemetryPushNeedsAttention = false
         didLoadTelemetryIntent = true
         telemetryProfileID = deviceProfileID
         let defaults = UserDefaults.standard
@@ -531,6 +614,7 @@ final class DiagnosticsService {
                         minDeltas: minDeltas
                     )
                     guard let self, !Task.isCancelled else { return }
+                    self.watchExpiry(subscription, session: session, key: publicKey)
                     self.telemetryPushEnabled = true
                     self.telemetryPushNeedsAttention = false
                     self.telemetryPushStatus = subscription.scopeName.map {
@@ -556,10 +640,9 @@ final class DiagnosticsService {
         async let radio = try? session.getStatsRadio()
         async let packets = try? session.getStatsPackets()
         async let batt = try? session.getBattery()
-        coreStats = await core
-        radioStats = await radio
-        packetStats = await packets
-        battery = await batt
+        let snapshot = await (core, radio, packets, batt)
+        guard !Task.isCancelled, self.session === session else { return }
+        (coreStats, radioStats, packetStats, battery) = snapshot
         statsUpdatedAt = .now
         if let radioStats {
             radioHistory.append(RadioHistorySample(
@@ -578,7 +661,7 @@ final class DiagnosticsService {
         guard !isMonitoringRadio else { return }
         isMonitoringRadio = true
         radioMonitoringTask = Task { [weak self] in
-            while !Task.isCancelled {
+            while !Task.isCancelled, self != nil {
                 // Paused while the app is in the background (it keeps
                 // running there for Bluetooth); picks up again on return.
                 if Self.isAppActive {
@@ -590,7 +673,7 @@ final class DiagnosticsService {
                     break
                 }
             }
-            self?.isMonitoringRadio = false
+            // stopRadioMonitoring owns the flag. A replacement may already be running.
         }
     }
 
@@ -796,6 +879,7 @@ final class DiagnosticsService {
             return
         }
         isDiscovering = true
+        defer { isDiscovering = false }
         discoveredNodes = []
         do {
             // Subscribe before the broadcast. A nearby node can reply before
@@ -823,7 +907,7 @@ final class DiagnosticsService {
             var foreignTagResponses = 0
             let collectTask = Task { [weak self] in
                 for await event in stream {
-                    guard let self else { continue }
+                    guard let self, !Task.isCancelled, self.session === session else { return }
                     switch event {
                     case let .discoverResponse(response):
                         if response.tag != requestTagData { foreignTagResponses += 1 }
@@ -837,6 +921,8 @@ final class DiagnosticsService {
                     }
                 }
             }
+            defer { collectTask.cancel() }
+            guard !Task.isCancelled, self.session === session else { return }
             // Prefer complete keys so an answer can be saved as a real
             // addressable contact. Older/low-bandwidth responders may still
             // return a prefix; the UI keeps those visible but read-only.
@@ -845,7 +931,8 @@ final class DiagnosticsService {
                 prefixOnly: false,
                 tag: requestTag
             )
-            try? await Task.sleep(for: .seconds(window / 2))
+            try await Task.sleep(for: .seconds(window / 2))
+            guard self.session === session else { return }
             // Compatibility fallback: reference clients (meshcore_py,
             // meshcore-cli) only ever send the prefix-only form, so that is
             // the request shape deployed responder firmware is proven to
@@ -857,8 +944,8 @@ final class DiagnosticsService {
                 prefixOnly: true,
                 tag: requestTag
             )
-            try? await Task.sleep(for: .seconds(window / 2))
-            collectTask.cancel()
+            try await Task.sleep(for: .seconds(window / 2))
+            guard self.session === session else { return }
             lastError = nil
             if discoveredNodes.isEmpty {
                 // Label which layer went silent so an empty scan is
@@ -874,9 +961,9 @@ final class DiagnosticsService {
                 lastError = "Note: \(foreignTagResponses) response(s) carried a different request tag (another client may be scanning too); they are included above."
             }
         } catch {
+            guard !Task.isCancelled, self.session === session else { return }
             lastError = error.userSentence
         }
-        isDiscovering = false
     }
 
     /// Deduplicates scan answers: a node can answer more than once during a

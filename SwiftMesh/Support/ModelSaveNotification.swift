@@ -29,3 +29,12 @@ extension Notification {
         return names.isEmpty || !names.isDisjoint(with: entities)
     }
 }
+
+extension Notification {
+    // Keep in sync with UnreadCounter and DeviceHub.makeStatusSnapshots.
+    private static let unreadEntities: Set<String> = ["PersistedMessage", "PersistedChannel", "MutedPeer"]
+    private static let statusEntities = unreadEntities.union(["PersistedContact", "DeviceProfile"])
+
+    var affectsUnreadCounts: Bool { touchesSavedEntities(Self.unreadEntities) }
+    var affectsStatusSnapshots: Bool { touchesSavedEntities(Self.statusEntities) }
+}

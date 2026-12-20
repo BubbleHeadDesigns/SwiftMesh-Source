@@ -7,6 +7,7 @@
 //
 
 import SwiftUI
+import SwiftData
 import PhotosUI
 import ImageIO
 
@@ -21,8 +22,9 @@ struct ContactAppearanceSection: View {
             HStack(spacing: 16) {
                 NodeAvatar(contact: contact, size: 56)
                 VStack(alignment: .leading, spacing: 8) {
+                    let hasPhoto = contact.avatarImageData != nil
                     PhotosPicker(selection: $photoItem, matching: .images) {
-                        Label(contact.avatarImageData == nil ? "Choose Photo" : "Change Photo", systemImage: "photo")
+                        Label(!hasPhoto ? "Choose Photo" : "Change Photo", systemImage: "photo")
                     }
                     if contact.avatarImageData != nil || contact.avatarColorHex != nil {
                         Button("Use Type Color", systemImage: "arrow.uturn.backward") {

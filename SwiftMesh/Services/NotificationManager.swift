@@ -14,11 +14,16 @@
 
 import Foundation
 import UserNotifications
+import OSLog
 
 enum NotificationCategory {
     static let message = "dev.swiftmesh.message"
     static let replyAction = "dev.swiftmesh.reply"
     static let markReadAction = "dev.swiftmesh.markRead"
+    /// A Message Automations alert holding a shortcut it couldn't run in
+    /// the background (see MessageAutomationRunner).
+    static let automationShortcut = "dev.swiftmesh.automationShortcut"
+    static let runShortcutAction = "dev.swiftmesh.runShortcut"
 }
 
 /// Payload carried in a notification's `userInfo`, used to route a Quick
@@ -32,8 +37,28 @@ struct MessageNotificationInfo: Codable {
     let channelIndex: UInt8?
 }
 
+/// Dispatching the start of add() on a serial queue does not order its
+/// asynchronous completion against a subsequent removal. Chain only outage
+/// operations so the radio, badge and incoming banners never wait for them.
+@MainActor
+final class ReminderOperations {
+    private var tail: Task<Void, Never>?
+
+    @discardableResult
+    func enqueue(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        let previous = tail
+        let next = Task.detached {
+            await previous?.value
+            await operation()
+        }
+        tail = next
+        return next
+    }
+}
+
 @MainActor
 final class NotificationManager {
+    private let reminders = ReminderOperations()
     static let shared = NotificationManager()
 
     /// Tags every message notification for the Focus Filter defined in
@@ -78,7 +103,18 @@ final class NotificationManager {
             intentIdentifiers: [],
             options: [.customDismissAction]
         )
-        UNUserNotificationCenter.current().setNotificationCategories([category])
+        let runShortcut = UNNotificationAction(
+            identifier: NotificationCategory.runShortcutAction,
+            title: String(localized: "Run Shortcut"),
+            options: [.foreground]
+        )
+        let automationCategory = UNNotificationCategory(
+            identifier: NotificationCategory.automationShortcut,
+            actions: [runShortcut],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category, automationCategory])
     }
 
     /// How long a link may stay down before the reminder below fires. Long
@@ -92,18 +128,25 @@ final class NotificationManager {
     /// the same device replaces the pending one.
     func scheduleConnectionLostReminder(deviceProfileID: String, deviceName: String, delay: TimeInterval = connectionLostReminderDelay) {
         guard UserDefaults.standard.object(forKey: "notificationsEnabled") as? Bool ?? true else { return }
-        let content = UNMutableNotificationContent()
-        content.title = String(localized: "Not receiving messages")
-        content.body = String(localized: "SwiftMesh lost its connection to \(deviceName) and hasn't got it back. Open the app to reconnect.")
-        content.sound = .default
-        content.threadIdentifier = deviceProfileID
-        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(delay, 1), repeats: false)
-        let request = UNNotificationRequest(
-            identifier: Self.connectionLostReminderID(deviceProfileID),
-            content: content,
-            trigger: trigger
-        )
-        UNUserNotificationCenter.current().add(request)
+        reminders.enqueue {
+            let content = UNMutableNotificationContent()
+            content.title = String(localized: "Not receiving messages")
+            content.body = String(localized: "SwiftMesh lost its connection to \(deviceName) and hasn't got it back. Open the app to reconnect.")
+            content.sound = .default
+            content.threadIdentifier = deviceProfileID
+            let trigger = UNTimeIntervalNotificationTrigger(timeInterval: max(delay, 1), repeats: false)
+            let request = UNNotificationRequest(
+                identifier: Self.connectionLostReminderID(deviceProfileID),
+                content: content,
+                trigger: trigger
+            )
+            do {
+                try await UNUserNotificationCenter.current().add(request)
+            } catch {
+                Logger(subsystem: "dev.swiftmesh.mesh", category: "Notifications")
+                    .error("Connection reminder rejected, code=\((error as NSError).code, privacy: .public)")
+            }
+        }
     }
 
     /// A message queued on the Apple Watch while the phone was away reached
@@ -118,14 +161,27 @@ final class NotificationManager {
         UNUserNotificationCenter.current().add(request)
     }
 
+    // Notification Center can synchronously wait on its XPC service. Keep
+    // these operations ordered without blocking radio teardown on MainActor.
+    private let notificationQueue = DispatchQueue(label: "dev.swiftmesh.notifications")
+
+    func setBadgeCount(_ total: Int) {
+        notificationQueue.async {
+            UNUserNotificationCenter.current().setBadgeCount(total) { _ in }
+        }
+    }
+
     /// Cancels the reminder (link back up, or the user disconnected on purpose).
     func cancelConnectionLostReminder(deviceProfileID: String) {
         let id = Self.connectionLostReminderID(deviceProfileID)
-        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: [id])
-        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
+        reminders.enqueue {
+            let center = UNUserNotificationCenter.current()
+            center.removePendingNotificationRequests(withIdentifiers: [id])
+            center.removeDeliveredNotifications(withIdentifiers: [id])
+        }
     }
 
-    private static func connectionLostReminderID(_ deviceProfileID: String) -> String {
+    nonisolated static func connectionLostReminderID(_ deviceProfileID: String) -> String {
         "connection-lost:\(deviceProfileID)"
     }
 
@@ -173,6 +229,47 @@ final class NotificationManager {
         UNUserNotificationCenter.current().add(request)
     }
 
+    /// A Message Automations match. Posted even when the conversation is
+    /// muted, since the rule asked for it. `pendingShortcut` is a shortcut
+    /// iOS wouldn't let the app run from the background: tapping the alert
+    /// (or Run Shortcut) runs it.
+    func postAutomationAlert(
+        ruleName: String,
+        senderName: String?,
+        conversationName: String,
+        text: String,
+        info: MessageNotificationInfo,
+        pendingShortcut: String?
+    ) {
+        let content = UNMutableNotificationContent()
+        content.title = ruleName
+        content.subtitle = senderName.map { String(localized: "\($0) in \(conversationName)") } ?? conversationName
+        content.body = text
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        content.threadIdentifier = info.threadID
+        content.filterCriteria = Self.focusFilterCriteria
+        var userInfo: [String: Any] = [:]
+        if let data = try? JSONEncoder().encode(info) {
+            userInfo["payload"] = String(data: data, encoding: .utf8) ?? ""
+        }
+        if let pendingShortcut {
+            content.categoryIdentifier = NotificationCategory.automationShortcut
+            userInfo[Self.shortcutNameKey] = pendingShortcut
+            userInfo[Self.shortcutInputKey] = text
+        }
+        content.userInfo = userInfo
+        let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(request)
+    }
+
+    nonisolated fileprivate static let shortcutNameKey = "automationShortcutName"
+    nonisolated fileprivate static let shortcutInputKey = "automationShortcutInput"
+
+    fileprivate func handleAutomationShortcut(name: String, input: String) {
+        MessageAutomationRunner.runShortcut(named: name, input: input)
+    }
+
     fileprivate func handle(actionIdentifier: String, payloadString: String?, userText: String?) {
         guard
             let payloadString,
@@ -213,6 +310,13 @@ final class NotificationManager {
             let actionIdentifier = response.actionIdentifier
             let payloadString = response.notification.request.content.userInfo["payload"] as? String
             let userText = (response as? UNTextInputNotificationResponse)?.userText
+            let userInfo = response.notification.request.content.userInfo
+            if let shortcut = userInfo[NotificationManager.shortcutNameKey] as? String,
+               actionIdentifier == UNNotificationDefaultActionIdentifier || actionIdentifier == NotificationCategory.runShortcutAction {
+                let input = userInfo[NotificationManager.shortcutInputKey] as? String ?? ""
+                await owner?.handleAutomationShortcut(name: shortcut, input: input)
+                return
+            }
             await owner?.handle(actionIdentifier: actionIdentifier, payloadString: payloadString, userText: userText)
         }
     }

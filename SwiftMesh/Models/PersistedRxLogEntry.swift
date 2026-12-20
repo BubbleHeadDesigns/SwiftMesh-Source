@@ -78,3 +78,20 @@ public final class PersistedRxLogEntry {
         self.packetHash = packetHash
     }
 }
+
+extension PersistedRxLogEntry {
+    /// Only temporary path-correlation rows are eligible. Keep pending
+    /// inserts and unrelated user edits in the caller's context untouched.
+    @MainActor
+    static func prune(in context: ModelContext, profileID: String, before cutoff: Date) throws {
+        let maintenance = ModelContext(context.container)
+        let expired = #Predicate<PersistedRxLogEntry> {
+            $0.deviceProfileID == profileID && $0.receivedAt < cutoff
+        }
+        var probe = FetchDescriptor<PersistedRxLogEntry>(predicate: expired)
+        probe.fetchLimit = 1
+        guard try !maintenance.fetchIdentifiers(probe).isEmpty else { return }
+        try maintenance.delete(model: PersistedRxLogEntry.self, where: expired)
+        try maintenance.save()
+    }
+}

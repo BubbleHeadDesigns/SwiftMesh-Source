@@ -71,3 +71,57 @@ extension Section where Parent == SettingsSectionHeader, Footer == EmptyView, Co
         self.init(content: content, header: { SettingsSectionHeader(title: title, symbol: symbol, tint: tint) })
     }
 }
+
+/// A Settings row that opens another screen. On iPhone and iPad it pushes,
+/// like iOS Settings. In the Mac Settings window it opens a sheet instead:
+/// a pushed screen's back button landed in the window's tab bar, where it
+/// did nothing, and Mac settings windows present detail in sheets anyway.
+struct SettingsDestinationLink<Label: View, Destination: View>: View {
+    @ViewBuilder let destination: () -> Destination
+    @ViewBuilder let label: () -> Label
+    #if os(macOS)
+    @State private var isPresented = false
+    #endif
+
+    init(@ViewBuilder destination: @escaping () -> Destination, @ViewBuilder label: @escaping () -> Label) {
+        self.destination = destination
+        self.label = label
+    }
+
+    var body: some View {
+        #if os(macOS)
+        Button {
+            isPresented = true
+        } label: {
+            HStack {
+                label()
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .sheet(isPresented: $isPresented) {
+            NavigationStack {
+                destination()
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { isPresented = false }
+                        }
+                    }
+            }
+            .frame(minWidth: 560, idealWidth: 620, minHeight: 520, idealHeight: 620)
+        }
+        #else
+        NavigationLink(destination: destination, label: label)
+        #endif
+    }
+}
+
+extension SettingsDestinationLink where Label == Text {
+    init(_ title: LocalizedStringKey, @ViewBuilder destination: @escaping () -> Destination) {
+        self.init(destination: destination) { Text(title) }
+    }
+}

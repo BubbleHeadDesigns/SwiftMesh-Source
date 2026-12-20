@@ -45,6 +45,7 @@ final class LocalAPIServer {
     // process sample of a hung SwiftMesh, right after opening Settings,
     // showed the main thread parked inside Swift's fatal-error reporting
     // path underneath `EnvironmentValues.subscript.getter`.
+    static let metricsPreference = "localAPIShareTelemetryMetrics"
     private static weak var activeInstance: LocalAPIServer?
     static var shared: LocalAPIServer? { activeInstance }
 
@@ -74,12 +75,17 @@ final class LocalAPIServer {
         }
         do {
             let parameters = NWParameters.tcp
-            if !LocalAPISettingsStore.allowLANAccess {
+            let newListener: NWListener
+            if LocalAPISettingsStore.allowLANAccess {
+                newListener = try NWListener(using: parameters, on: nwPort)
+            } else {
                 // Loopback only. `requiredLocalEndpoint` is the documented
-                // way to pin an NWListener to one address.
+                // way to pin an NWListener to one address. It already carries
+                // the port, so the listener must not be given it again:
+                // passing both fails with POSIX 22 (Invalid argument).
                 parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+                newListener = try NWListener(using: parameters)
             }
-            let newListener = try NWListener(using: parameters, on: nwPort)
             newListener.newConnectionHandler = { [weak self] connection in
                 Task { @MainActor in self?.accept(connection) }
             }
@@ -206,6 +212,23 @@ final class LocalAPIServer {
     // MARK: - Routing
 
     private func handle(_ request: HTTPRequest) async -> HTTPResponse {
+        // The one unauthenticated route: what Settings links to, so opening
+        // the API in a browser shows it's running and how to call it rather
+        // than a bare 401. It reveals nothing about devices or messages.
+        if request.method == "GET", request.path == "/" {
+            // A browser (the link in Settings) gets a readable page; scripts
+            // asking for JSON get the same facts as JSON.
+            if request.headers["accept"]?.contains("text/html") == true {
+                return HTTPResponse(status: 200, html: Self.infoPage(host: request.headers["host"]))
+            }
+            return HTTPResponse(status: 200, json: [
+                "service": "SwiftMesh Local API",
+                "status": "running",
+                "authorization": "Every other request needs the header: Authorization: Bearer <token from SwiftMesh Settings>",
+                "endpoints": ["GET /status", "GET /metrics?device=<id>", "GET /contacts?device=<id>", "POST /message"]
+            ])
+        }
+
         guard let presented = request.bearerToken,
               Self.constantTimeEquals(presented, LocalAPISettingsStore.token) else {
             return HTTPResponse(status: 401, json: ["error": "unauthorized"])
@@ -214,6 +237,10 @@ final class LocalAPIServer {
         switch (request.method, request.path) {
         case ("GET", "/status"):
             return HTTPResponse(status: 200, json: ["devices": statusPayload()])
+        case ("GET", "/metrics"):
+            return Self.metricsResponse(profileID: request.queryItems["device"],
+                                        enabled: UserDefaults.standard.bool(forKey: Self.metricsPreference),
+                                        context: modelContext)
         case ("GET", "/contacts"):
             return contactsPayload(for: request.queryItems["device"])
         case ("POST", "/message"):
@@ -221,6 +248,57 @@ final class LocalAPIServer {
         default:
             return HTTPResponse(status: 404, json: ["error": "not found"])
         }
+    }
+
+    /// The page a browser sees at `/`. Deliberately static: it never shows
+    /// the token or anything about radios, contacts or messages, because
+    /// with network access on anyone on the network can open it.
+    static func infoPage(host: String?) -> String {
+        // Host comes from the client, so it's only echoed back when it is a
+        // plain host[:port]; anything else could inject markup into the page.
+        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]")
+        let safeHost = host.flatMap { !$0.isEmpty && $0.count <= 255 && $0.allSatisfy(allowed.contains) ? $0 : nil }
+        let base = "http://" + (safeHost ?? "localhost:\(LocalAPISettingsStore.port)")
+        return """
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>SwiftMesh Local API</title>
+        <style>
+          :root { color-scheme: light dark; }
+          body { font: 15px -apple-system, system-ui, sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.5; }
+          h1 { font-size: 26px; margin-bottom: 4px; }
+          .status { color: #1f9d55; font-weight: 600; }
+          table { border-collapse: collapse; width: 100%; margin: 12px 0 20px; }
+          th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid rgba(128,128,128,.3); vertical-align: top; }
+          code, pre { font: 13px ui-monospace, SFMono-Regular, Menlo, monospace; }
+          pre { background: rgba(128,128,128,.12); padding: 12px 14px; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; }
+          .note { color: gray; font-size: 13px; }
+        </style></head><body>
+        <h1>SwiftMesh Local API</h1>
+        <p class="status">&#9679; Running at \(base)</p>
+        <p>Scripts and automation tools on this Mac (and, if you turned on network access, on your network) can read status and contacts and send messages through your connected radios.</p>
+        <h2>Authorization</h2>
+        <p>Every request below needs this header, with the Bearer Token from SwiftMesh &rsaquo; Settings &rsaquo; Integrations &rsaquo; Local API:</p>
+        <pre>Authorization: Bearer &lt;token&gt;</pre>
+        <h2>Endpoints</h2>
+        <table>
+          <tr><th>Request</th><th>What it does</th></tr>
+          <tr><td><code>GET /status</code></td><td>Connected radios and their state.</td></tr>
+          <tr><td><code>GET /metrics?device=&lt;id&gt;</code></td><td>24-hour sample count and latest age in seconds when telemetry metrics sharing is enabled.</td></tr>
+          <tr><td><code>GET /contacts?device=&lt;id&gt;</code></td><td>Contacts on one radio (use a radio's <code>profileID</code> from <code>/status</code>).</td></tr>
+          <tr><td><code>POST /message</code></td><td>Send a direct or channel message (JSON body).</td></tr>
+        </table>
+        <h2>Try it</h2>
+        <pre>curl -H "Authorization: Bearer &lt;token&gt;" \(base)/status</pre>
+        <p>Send to channel 0 (Public):</p>
+        <pre>curl -X POST -H "Authorization: Bearer &lt;token&gt;" \\
+             -d '{"text": "Hello mesh", "target": {"kind": "channel", "index": 0}}' \\
+             \(base)/message</pre>
+        <p class="note">For a direct message use <code>{"kind": "direct", "publicKeyHex": "…"}</code> with a key from <code>/contacts</code>.</p>
+        <p class="note">This page needs no token and never shows one, or anything about your radios, contacts or messages.</p>
+        </body></html>
+        """
     }
 
     /// Compares the full length of both strings regardless of where the
@@ -235,22 +313,44 @@ final class LocalAPIServer {
         return difference == 0
     }
 
+    /// No node keys, names, messages, locations or sensor values leave the store.
+    static func metricsResponse(profileID: String?, enabled: Bool, context: ModelContext,
+                                now: Date = .now) -> HTTPResponse {
+        guard enabled else { return HTTPResponse(status: 404, json: ["error": "not found"]) }
+        guard let profileID, !profileID.isEmpty else {
+            return HTTPResponse(status: 400, json: ["error": "missing ?device=<profileID> query parameter"])
+        }
+        let cutoff = now.addingTimeInterval(-86400)
+        var query = FetchDescriptor<TelemetrySample>(predicate: #Predicate {
+            $0.deviceProfileID == profileID && $0.timestamp >= cutoff && $0.timestamp <= now
+        }, sortBy: [SortDescriptor(\.timestamp, order: .reverse)])
+        do {
+            let count = try context.fetchCount(query)
+            var metrics: [String: Any] = ["sampleCount24h": count]
+            query.fetchLimit = 1
+            if let latest = try context.fetch(query).first {
+                metrics["latestSampleAgeSeconds"] = Int(now.timeIntervalSince(latest.timestamp))
+            }
+            return HTTPResponse(status: 200, json: metrics)
+        } catch {
+            return HTTPResponse(status: 500, json: ["error": "metrics unavailable"])
+        }
+    }
+
     private func statusPayload() -> [[String: Any]] {
         hub.connections.map { connection in
             let profileID = connection.profileID
-            let unreadCount = (try? modelContext.fetchCount(
-                FetchDescriptor<PersistedMessage>(predicate: #Predicate<PersistedMessage> {
-                    $0.deviceProfileID == profileID && $0.isRead == false && $0.isOutgoing == false && $0.isDeletedLocally == false
-                })
-            )) ?? 0
+            let unreadCount = (try? modelContext.fetchCount(UnreadCounter.visibleIncoming(profileID: profileID))) ?? 0
             var payload: [String: Any] = [
                 "profileID": profileID,
                 "displayName": connection.displayName,
                 "connected": connection.state == .connected,
                 "unreadCount": unreadCount
             ]
-            if let battery = connection.batteryInfo {
-                payload["batteryMillivolts"] = battery.level
+            let snapshot = RadioSnapshot(connection)
+            if let level = snapshot.millivolts, let date = snapshot.observedAt {
+                payload["batteryMillivolts"] = level
+                payload["batteryObservedAt"] = date
             }
             return payload
         }
@@ -363,16 +463,26 @@ struct HTTPResponse {
     let status: Int
     let body: Data
 
+    let contentType: String
+
     init(status: Int, json: [String: Any]) {
         self.status = status
-        self.body = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys])) ?? Data("{}".utf8)
+        self.body = (try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
+        self.contentType = "application/json"
+    }
+
+    init(status: Int, html: String) {
+        self.status = status
+        self.body = Data(html.utf8)
+        self.contentType = "text/html; charset=utf-8"
     }
 
     func encoded() -> Data {
         let statusText = HTTPResponse.reasonPhrase(for: status)
         var head = "HTTP/1.1 \(status) \(statusText)\r\n"
-        head += "Content-Type: application/json\r\n"
+        head += "Content-Type: \(contentType)\r\n"
         head += "Content-Length: \(body.count)\r\n"
+        head += "Cache-Control: no-store\r\n"
         head += "Connection: close\r\n\r\n"
         var data = Data(head.utf8)
         data.append(body)
@@ -385,6 +495,7 @@ struct HTTPResponse {
         case 400: "Bad Request"
         case 401: "Unauthorized"
         case 404: "Not Found"
+        case 500: "Internal Server Error"
         case 502: "Bad Gateway"
         default: "Error"
         }

@@ -1,11 +1,44 @@
-# SwiftMesh 1.0 · iOS build 31
+# SwiftMesh
 
-Made by **BubbleHead Designs**. This historical source package covers the first iPhone and iPad release of SwiftMesh, a native client for MeshCore radios. It includes the iOS widget extension. The tree also contains Mac and Watch work, but this archive represents only the iOS release.
+**Made by BubbleHead Designs** · Version 1.0.2 · Build 40 · Source revision 3
 
-Start with [build instructions](SETUP.md) or read the [recovery evidence and changes](RELEASE_PROVENANCE.md). The package is a reconstruction with documented edits. It does not reproduce Apple's signed download byte for byte. Use a disposable environment, synthetic contacts and your own application identifiers.
+SwiftMesh is a native MeshCore client for iPhone, iPad and Mac, with a companion app for Apple Watch. Connect a MeshCore radio to exchange messages, see which repeaters carried traffic and compare routes from places you operate.
 
-Original SwiftMesh software is provided under the [GNU General Public License version 3 only](LICENSE), without warranty to the extent allowed by law. The developer includes the accompanying app icons and launch artwork under the same terms to the extent of rights held. See [third-party notices](THIRD_PARTY_NOTICES.md) for separate terms. Please distinguish independent builds from the original app. This request adds no license condition.
+## Choose how to get started
 
-Copyright © 2026 BubbleHead Designs. Developed with assistance from Claude and OpenAI Codex.
+| I want to… | Start here |
+| --- | --- |
+| Use a radio | Connect a companion running compatible MeshCore firmware. Open the in-app user guide in Settings for setup and operating instructions. |
+| Explore without a radio | Build a [developer copy](BUILDING.md) and try the [Debug simulation](TESTING.md#try-the-simulation). |
+| Check what leaves my device | Read [Privacy and data flows](PRIVACY.md), including online terrain analysis and MQTT packet uploads. |
+| Review the implementation | Follow a message through the [architecture guide](ARCHITECTURE.md). |
+| Report a security problem | Use the [private reporting instructions](SECURITY.md). |
 
-For help contact [support@bubbleheaddesigns.com](mailto:support@bubbleheaddesigns.com). Follow the [private reporting instructions](SECURITY.md) for security concerns.
+| Platform | Minimum OS | Radio connection |
+| --- | --- | --- |
+| iPhone and iPad | iOS or iPadOS 18 | Bluetooth LE or a compatible Wi-Fi companion |
+| Mac | macOS 15 | Bluetooth LE, Wi-Fi or USB serial |
+| Apple Watch | watchOS 11 | Through the paired iPhone |
+
+## What you can do
+
+- **Chat.** Follow channels, send direct messages, read room posts and return to unread messages. Use quoted replies and reactions with compatible peers.
+- **Inspect traffic.** Review received packets, signal readings and saved paths. A zero-hop path can be a valid direct connection. A drawn route can include inferred locations.
+- **Map coverage.** Follow live traffic, prepare offline maps and record which nearby nodes answer during a drive. Online terrain analysis sends coordinates to an external service.
+- **Share media.** Exchange short voice clips and photos with compatible peers. Read the [media limitations](SECURITY.md#messages-and-media) before sharing sensitive material.
+- **Move your data.** Export a password-protected app backup. Restore replaces local data. The backup includes channel keys and excludes the radio's identity key.
+- **Connect other tools.** Optional MQTT, TAK and Mac automation features have different permissions and data flows. Enable only the connections you need.
+
+Radio delivery depends on the companion, firmware, coverage and destination. The Watch relies on the phone. A queued request does not confirm delivery.
+
+## Get help
+
+For general questions, email [support@bubbleheaddesigns.com](mailto:support@bubbleheaddesigns.com). For security issues, follow [the private reporting process](SECURITY.md). Keep real messages, coordinates, keys and unredacted logs out of public reports.
+
+## About this source
+
+This snapshot covers [1.0.2 build 40](CHANGELOG.md). See [release provenance](RELEASE_PROVENANCE.md) for the build comparison, source preparation changes and limits of validation. [Contributing](CONTRIBUTING.md) describes how to report problems and prepare a patch.
+
+Copyright © 2026 BubbleHead Designs. SwiftMesh is independently developed with assistance from Claude and OpenAI Codex.
+
+The original SwiftMesh code in this distribution is licensed under [GNU GPL version 3 only](LICENSE) (`GPL-3.0-only`), without warranty to the extent permitted by law. You may use, study, modify and redistribute it under those terms. See [third-party notices](THIRD_PARTY_NOTICES.md) for component terms and [branding](TRADEMARKS.md) for attribution and fork guidance.

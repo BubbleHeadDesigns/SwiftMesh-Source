@@ -36,6 +36,10 @@ struct WardriveSample: Codable, Identifiable, Equatable, Sendable {
     /// The companion's noise floor at the time, dBm.
     let noiseFloor: Int?
 
+    // Optional for pre-session files. A scan may yield multiple responders.
+    var surveyID: UUID?
+    var scanID: UUID?
+
     var isDrop: Bool { nodeKeyHex == nil }
 }
 
@@ -43,22 +47,91 @@ struct WardriveSample: Codable, Identifiable, Equatable, Sendable {
 struct WardriveStore {
     let deviceProfileID: String
 
-    private var fileURL: URL? {
-        guard let directory = try? FileManager.default.url(
-            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
-        ) else { return nil }
+    var directory: URL? = nil
+
+    func url() throws -> URL {
+        let base = try directory ?? FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let safeID = deviceProfileID.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
-        return directory.appendingPathComponent("wardrive-\(safeID).json")
+        return base.appendingPathComponent("wardrive-\(safeID).json")
     }
 
-    func load() -> [WardriveSample] {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return [] }
-        return (try? JSONDecoder().decode([WardriveSample].self, from: data)) ?? []
+    private func previous(_ url: URL) -> URL { url.appendingPathExtension("previous") }
+
+    private func read(_ url: URL) throws -> [WardriveSample] {
+        let samples = try JSONDecoder().decode([WardriveSample].self, from: Data(contentsOf: url))
+        guard samples.allSatisfy(\.isValidSurveyPoint) else { throw CocoaError(.fileReadCorruptFile) }
+        return samples
     }
 
-    func save(_ samples: [WardriveSample]) {
-        guard let fileURL, let data = try? JSONEncoder().encode(samples) else { return }
-        try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    func load() throws -> (samples: [WardriveSample], recovered: Bool) {
+        let file = try url()
+        do {
+            return (try read(file), false)
+        } catch {
+            if let backup = try? read(previous(file)) { return (backup, true) }
+            if (error as? CocoaError)?.code == .fileReadNoSuchFile,
+               !FileManager.default.fileExists(atPath: previous(file).path) { return ([], false) }
+            throw error
+        }
+    }
+
+    func save(_ samples: [WardriveSample]) throws {
+        guard samples.allSatisfy(\.isValidSurveyPoint) else { throw CocoaError(.fileWriteUnknown) }
+        let file = try url()
+        let options: Data.WritingOptions = [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+        let data = try JSONEncoder().encode(samples)
+        if FileManager.default.fileExists(atPath: file.path) {
+            let old = try Data(contentsOf: file)
+            // Never rotate unreadable bytes over a working recovery copy.
+            let valid = try JSONDecoder().decode([WardriveSample].self, from: old)
+            guard valid.allSatisfy(\.isValidSurveyPoint) else { throw CocoaError(.fileReadCorruptFile) }
+            try old.write(to: previous(file), options: options)
+        }
+        try data.write(to: file, options: options)
+    }
+
+    func restorePrevious() throws -> [WardriveSample] {
+        let file = try url()
+        let saved = try read(previous(file))
+        try JSONEncoder().encode(saved).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        return saved
+    }
+
+    func clear() throws {
+        let file = try url()
+        if FileManager.default.fileExists(atPath: previous(file).path) {
+            try FileManager.default.removeItem(at: previous(file))
+        }
+        try Data("[]".utf8).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+}
+
+extension WardriveSample {
+    var isValidSurveyPoint: Bool {
+        (-90...90).contains(latitude) && (-180...180).contains(longitude) &&
+        horizontalAccuracy.isFinite && horizontalAccuracy >= 0 && timestamp.timeIntervalSince1970.isFinite &&
+        (localSNR?.isFinite ?? true) && (remoteSNR?.isFinite ?? true) &&
+        (nodeKeyHex.map { !$0.isEmpty && $0.allSatisfy(\.isHexDigit) } ?? true)
+    }
+}
+
+struct WardriveSurvey: Identifiable {
+    let id: UUID?
+    let samples: [WardriveSample]
+    let started: Date
+    let scans: Int?
+    let drops: Int
+    let responders: Int
+
+    static func summaries(_ samples: [WardriveSample]) -> [Self] {
+        Dictionary(grouping: samples, by: \.surveyID).compactMap { id, rows in
+            guard let started = rows.map(\.timestamp).min() else { return nil }
+            let scans = rows.allSatisfy { $0.scanID != nil } ? Set(rows.compactMap(\.scanID)).count : nil
+            return Self(id: id, samples: rows, started: started, scans: scans,
+                        drops: rows.filter(\.isDrop).count,
+                        responders: Set(rows.compactMap { $0.nodeKeyHex?.uppercased() }).count)
+        }.sorted { $0.started > $1.started }
     }
 }
 
@@ -81,6 +154,9 @@ final class WardriveService {
     private let diagnostics: DiagnosticsService
     private weak var connection: DeviceConnection?
     private var store: WardriveStore?
+    private var surveyID = UUID()
+    enum StorageIssue { case unreadable, recovered, unsaved, clearFailed }
+    private(set) var storageIssue: StorageIssue?
     private var loopTask: Task<Void, Never>?
     private var lastScanLocation: CLLocationCoordinate2D?
     private var lastScanAt: Date?
@@ -106,21 +182,56 @@ final class WardriveService {
     }
 
     func attach(connection: DeviceConnection) {
+        if store?.deviceProfileID == connection.profileID {
+            self.connection = connection
+            return
+        }
+        if isRunning { stop() }
+        storageIssue = nil
         self.connection = connection
         let store = WardriveStore(deviceProfileID: connection.profileID)
         self.store = store
-        samples = store.load()
+        samples = []
+        reload()
+    }
+
+    func reload() {
+        guard let store, !isRunning, storageIssue != .unsaved else { return }
+        do {
+            let history = try store.load()
+            status = nil
+            samples = history.samples
+            storageIssue = history.recovered ? .recovered : nil
+        } catch { storageIssue = .unreadable }
+    }
+
+    func retryStorage() {
+        guard let store, !isRunning else { return }
+        do {
+            switch storageIssue {
+            case .recovered: samples = try store.restorePrevious()
+            case .unsaved: try store.save(samples)
+            default: reload(); return
+            }
+            status = nil
+            storageIssue = nil
+        } catch {
+            status = String(localized: "The survey could not be saved. The in-memory samples are still available for export.")
+        }
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard !isRunning, store != nil, storageIssue == nil else { return }
+        surveyID = UUID()
+        scanCount = 0
+        lastScanLocation = nil
         isRunning = true
         status = String(localized: "Waiting for a precise location…")
         location.requestAuthorization()
         location.setWardriveMode(true)
         location.startUpdating(reason: Self.locationReason)
         loopTask = Task { [weak self] in
-            while !Task.isCancelled {
+            while !Task.isCancelled, self != nil {
                 await self?.scanIfDue()
                 try? await Task.sleep(for: .seconds(5))
             }
@@ -137,9 +248,14 @@ final class WardriveService {
     }
 
     func clearAll() {
-        samples = []
-        scanCount = 0
-        store?.save(samples)
+        guard !isRunning, let store else { return }
+        do {
+            try store.clear()
+            samples = []
+            status = nil
+            scanCount = 0
+            storageIssue = nil
+        } catch { storageIssue = .clearFailed }
     }
 
     private func scanIfDue() async {
@@ -166,9 +282,12 @@ final class WardriveService {
         status = String(localized: "Scanning…")
         lastScanAt = .now
         lastScanLocation = here
+        let source = connection?.currentSession
         await diagnostics.refreshStats()
+        guard !Task.isCancelled, isRunning, let source, connection?.currentSession === source else { return }
         let noiseFloor = diagnostics.radioStats.map { Int($0.noiseFloor) }
         await diagnostics.discoverNodes()
+        guard !Task.isCancelled, isRunning, connection?.currentSession === source else { return }
         scanCount += 1
 
         let responders = diagnostics.discoveredNodes.filter {
@@ -189,8 +308,18 @@ final class WardriveService {
                 )
             }
         }
-        samples.append(contentsOf: newSamples)
-        store?.save(samples)
+        let scanID = UUID()
+        for var sample in newSamples {
+            sample.surveyID = surveyID
+            sample.scanID = scanID
+            samples.append(sample)
+        }
+        do { try store?.save(samples) }
+        catch {
+            stop()
+            storageIssue = .unsaved
+            return
+        }
         status = responders.isEmpty
             ? String(localized: "Last scan: no repeaters answered")
             : String(localized: "Last scan: \(responders.count) answered")

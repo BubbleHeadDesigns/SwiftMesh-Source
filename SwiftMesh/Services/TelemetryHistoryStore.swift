@@ -24,9 +24,11 @@ final class TelemetryHistoryStore {
     }
 
     func record(_ response: TelemetryResponse, deviceProfileID: String, at now: Date = .now) {
+        let timestamp = response.timestamp ?? now
+        guard timestamp <= now, now.timeIntervalSince(timestamp) <= Self.retention else { return }
         let samples = Self.samples(from: response.dataPoints, deviceProfileID: deviceProfileID,
                                    nodeKeyPrefixHex: response.publicKeyPrefix.prefix(6).hexString,
-                                   timestamp: response.timestamp ?? now)
+                                   timestamp: timestamp)
         insert(samples, now: now)
     }
 
@@ -51,6 +53,7 @@ final class TelemetryHistoryStore {
             case let .digital(isOn): value = isOn ? 1 : 0
             default: return nil
             }
+            guard value.isFinite else { return nil }
             return TelemetrySample(
                 deviceProfileID: deviceProfileID,
                 nodeKeyPrefixHex: nodeKeyPrefixHex.lowercased(),
@@ -75,6 +78,11 @@ final class TelemetryHistoryStore {
         case .concentration: "ppm"
         default: ""
         }
+    }
+
+    static func visible(_ samples: [TelemetrySample], duration: TimeInterval, now: Date) -> [TelemetrySample] {
+        let cutoff = now.addingTimeInterval(-duration)
+        return samples.filter { $0.value.isFinite && $0.timestamp >= cutoff && $0.timestamp <= now }
     }
 
     private func insert(_ samples: [TelemetrySample], now: Date) {

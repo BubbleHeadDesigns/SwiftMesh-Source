@@ -57,7 +57,6 @@ struct DeviceTabView: View {
     }
     /// Settings, device switching and connect/disconnect, where the status
     /// strip that normally holds them isn't shown (iPhone Duo).
-    @Environment(\.connectionMenuButton) private var connectionMenuButton
 
     @State private var name = ""
     @State private var latitudeText = ""
@@ -67,7 +66,6 @@ struct DeviceTabView: View {
     @State private var spreadingFactorText = ""
     @State private var codingRateText = ""
     @State private var txPowerText = ""
-    @State private var selectedRegionPresetID: String?
     @State private var radioValidationError: String?
     @State private var pendingRadioSettings: RadioSettings?
     @State private var advertisementIsFlood = false
@@ -250,16 +248,23 @@ struct DeviceTabView: View {
                     autoAddSection
                 case .radio:
                     Section("Radio", symbol: "dot.radiowaves.left.and.right", tint: .cyan) {
-                        Picker("Region", selection: $selectedRegionPresetID) {
-                            Text("Custom").tag(String?.none)
-                            ForEach(RadioRegionPreset.all) { preset in
-                                Text(preset.name).tag(String?.some(preset.id))
+                        let match = RadioRegionPreset.matching(frequency: frequencyText, bandwidth: bandwidthText,
+                                                               sf: spreadingFactorText, rate: codingRateText)
+                        LabeledContent("Region") {
+                            Menu {
+                                ForEach(RadioRegionPreset.all) { preset in
+                                    Button(preset.name) {
+                                        frequencyText = String(preset.frequencyMHz)
+                                        bandwidthText = String(preset.bandwidthKHz)
+                                        spreadingFactorText = String(preset.spreadingFactor)
+                                        codingRateText = String(preset.codingRate)
+                                    }
+                                }
+                            } label: {
+                                if let match { Text(verbatim: match.name) } else { Text("Custom") }
                             }
                         }
-                        .onChange(of: selectedRegionPresetID) { _, newID in
-                            applyRegionPreset(id: newID)
-                        }
-                        Text("Choosing a region fills in the fields below with that region's known-good radio settings; TX power isn't part of a preset and is left as-is. Selecting a region here doesn't save anything on its own — edit the fields if needed, then tap Save Radio Settings.")
+                        Text("Choosing a region fills in the fields below and leaves TX power unchanged. Edit the fields for a custom setup. Check the values before tapping Save Radio Settings.")
                             .font(.caption).foregroundStyle(.secondary)
                         LabeledTextField("Frequency (MHz)", text: $frequencyText)
                         LabeledTextField("Bandwidth (kHz)", text: $bandwidthText)
@@ -370,10 +375,8 @@ struct DeviceTabView: View {
             // no way out. Attach it once to the whole form (works for every
             // field), and also let scrolling dismiss the keyboard.
             .scrollDismissesKeyboard(.interactively)
+            .connectionMenuToolbar()
             .toolbar {
-                if let connectionMenuButton {
-                    ToolbarItem(placement: .primaryAction) { connectionMenuButton }
-                }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Done") {
@@ -486,18 +489,6 @@ struct DeviceTabView: View {
         telemetryModeBase = Int(selfInfo.telemetryModeBase)
         telemetryModeLocation = Int(selfInfo.telemetryModeLocation)
         telemetryModeEnvironment = Int(selfInfo.telemetryModeEnvironment)
-    }
-
-    private func applyRegionPreset(id: String?) {
-        guard let id else { return }
-
-        for preset in RadioRegionPreset.all where preset.id == id {
-            frequencyText = String(preset.frequencyMHz)
-            bandwidthText = String(preset.bandwidthKHz)
-            spreadingFactorText = String(preset.spreadingFactor)
-            codingRateText = String(preset.codingRate)
-            return
-        }
     }
 
     /// Reads the node's settings into the form; on appear and on pull to

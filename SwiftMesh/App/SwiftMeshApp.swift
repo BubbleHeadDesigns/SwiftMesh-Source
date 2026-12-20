@@ -19,15 +19,37 @@ private enum StartupDiagnostics {
     }
 }
 
+/// Observe the aggregate app phase so multiple windows cannot each poll
+/// the radio. Temporary inactivity (Control Center, prompts) is not a sleep.
+struct BackgroundReturn {
+    private var pending = false
+
+    mutating func observe(_ phase: ScenePhase) -> Bool {
+        if phase == .background { pending = true }
+        guard phase == .active, pending else { return false }
+        pending = false
+        return true
+    }
+}
+
 @main
 struct SwiftMeshApp: App {
+    @Environment(\.scenePhase) private var phase
+    @State private var backgroundReturn = BackgroundReturn()
     @State private var modelContainer: ModelContainer? = nil
     @State private var hub: DeviceHub? = nil
     @State private var mqttBridge: MQTTBridgeService? = nil
     @State private var takGateway: TAKGatewayService? = nil
     @State private var meshCoreUplink: MeshCoreUplinkService? = nil
 
+    #if DEBUG
+    private static let simulationOnly = ProcessInfo.processInfo.arguments.contains("-SimulatedMesh")
+    #endif
+
     init() {
+        #if DEBUG
+        if Self.simulationOnly { return }
+        #endif
         // Must happen during launch, before any scene or async store open:
         // see BLECentral.shared.
         _ = BLECentral.shared
@@ -59,10 +81,21 @@ struct SwiftMeshApp: App {
                             #endif
                         }
                 } else {
+                    #if DEBUG
+                    if Self.simulationOnly {
+                        NavigationStack { SimulatedMeshView() }
+                    } else {
+                        SwiftMeshLaunchView()
+                    }
+                    #else
                     SwiftMeshLaunchView()
+                    #endif
                 }
             }
             .task {
+                #if DEBUG
+                guard !Self.simulationOnly else { return }
+                #endif
                 guard modelContainer == nil else { return }
                 // Present the launch surface before opening or migrating the
                 // SwiftData store, which can take noticeable time on a phone
@@ -104,8 +137,30 @@ struct SwiftMeshApp: App {
                 StartupDiagnostics.mark("Device hub created", since: launchStartedAt)
             }
         }
+        .onChange(of: phase, initial: true) { _, next in
+            if backgroundReturn.observe(next) { hub?.resumeAfterBackground() }
+        }
         #if os(macOS)
         .commands { SwiftMeshCommands() }
+        // Always open the main window at launch, even when the app last quit
+        // with it closed. Everything (store, radios, MQTT, Local API) starts
+        // from this window's task, so a launch with no window started nothing.
+        .defaultLaunchBehavior(.presented)
+        #endif
+
+        #if os(macOS)
+        // SwiftMesh > Settings… (⌘,), a window of its own as on every Mac
+        // app, instead of the iPhone sheet.
+        Settings {
+            if let modelContainer, let hub {
+                AppSettingsView()
+                    .environment(hub)
+                    .modelContainer(modelContainer)
+            } else {
+                ProgressView()
+                    .frame(width: 320, height: 200)
+            }
+        }
         #endif
     }
 }

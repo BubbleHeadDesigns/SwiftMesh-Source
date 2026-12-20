@@ -1,6 +1,22 @@
 import Foundation
 import os
 
+/// Use a fresh collector per request. A response alone does not tell us
+/// whether the companion flooded or used the configured direct route.
+public actor BinaryRouteEvidence {
+  public enum Kind: Sendable, Equatable { case unknown, direct, flood, mixed }
+  public private(set) var kind: Kind = .unknown
+  public private(set) var transmissions = 0
+
+  public init() {}
+
+  func observe(_ flag: UInt8) {
+    let next: Kind = flag == 0 ? .direct : flag == 1 ? .flood : .mixed
+    kind = transmissions == 0 || kind == next ? next : .mixed
+    transmissions += 1
+  }
+}
+
 public extension MeshCoreSession {
   /// Subscribes to telemetry pushes from a sensor node.
   ///
@@ -16,7 +32,8 @@ public extension MeshCoreSession {
     guard minDeltas.count >= 3, minDeltas.count <= 255 else {
       throw MeshCoreError.parseError("Telemetry subscription requires 3...255 bytes of LPP minimum deltas")
     }
-    let timeoutSeconds = UInt16(max(1, min(65_535, Int(timeout.rounded()))))
+    guard timeout.isFinite else { throw MeshCoreError.parseError("Invalid telemetry timeout") }
+    let timeoutSeconds = UInt16(max(1, min(65_535, timeout.rounded())))
     let pushTag = Data((0..<4).map { _ in UInt8.random(in: UInt8.min...UInt8.max) })
     let payload = PacketBuilder.telemetrySubscribePayload(
       pushTag: pushTag,
@@ -44,16 +61,20 @@ public extension MeshCoreSession {
       expiresAt: Date().addingTimeInterval(TimeInterval(response.0)),
       scopeName: response.1
     )
+    try Task.checkCancellation()
     telemetrySubscriptionKeys[prefix] = publicKey
+    telemetryLeases[prefix] = subscription
     await installTelemetryPushForwarder(publicKey: publicKey, subscription: subscription)
+    guard telemetryLeases[prefix] == subscription else { throw CancellationError() }
     telemetryRenewalTasks[prefix]?.cancel()
     telemetryRenewalTasks[prefix] = Task { [weak self] in
-      let renewalDelay = max(30, subscription.expiresAt.timeIntervalSinceNow - 60)
+      let renewalDelay = subscription.renewalDelay(at: Date())
       try? await Task.sleep(for: .seconds(renewalDelay))
       guard !Task.isCancelled, let self else { return }
       do {
         _ = try await self.subscribeTelemetry(from: publicKey, timeout: TimeInterval(response.0), minDeltas: minDeltas)
       } catch {
+        guard !Task.isCancelled else { return }
         self.logger.warning("Telemetry subscription renewal failed: \(error.localizedDescription)")
         await self.reportTelemetrySubscriptionFailure(TelemetrySubscriptionFailure(
           publicKeyPrefix: Data(publicKey.prefix(6)),
@@ -67,6 +88,12 @@ public extension MeshCoreSession {
   /// Cancels the telemetry subscription on a sensor node.
   func unsubscribeTelemetry(from publicKey: Data) async throws {
     try requireFullPublicKey(publicKey, operation: "unsubscribeTelemetry")
+    // Revoke local work first. A radio error must never restart a disabled feed.
+    let prefix = Data(publicKey.prefix(6))
+    telemetryRenewalTasks.removeValue(forKey: prefix)?.cancel()
+    telemetryPushTasks.removeValue(forKey: prefix)?.cancel()
+    telemetryLeases.removeValue(forKey: prefix)
+    telemetrySubscriptionKeys.removeValue(forKey: prefix)
     try await requestResponseSerializer.withSerialization { [self] in
       _ = try await performBinaryExchange(
         request: PacketBuilder.binaryRequest(to: publicKey, type: .telemetryUnsubscribe),
@@ -74,11 +101,13 @@ public extension MeshCoreSession {
         operation: "Telemetry unsubscribe"
       ) { responseData, _ in responseData.isEmpty ? UInt8(1) : responseData.first }
     }
-    telemetryPushTasks[Data(publicKey.prefix(6))]?.cancel()
-    telemetryPushTasks.removeValue(forKey: Data(publicKey.prefix(6)))
-    telemetryRenewalTasks[Data(publicKey.prefix(6))]?.cancel()
-    telemetryRenewalTasks.removeValue(forKey: Data(publicKey.prefix(6)))
-    telemetrySubscriptionKeys.removeValue(forKey: Data(publicKey.prefix(6)))
+  }
+
+  /// The latest confirmed deadline, including successful automatic renewals.
+  func telemetryExpiry(for publicKey: Data) -> Date? {
+    let prefix = Data(publicKey.prefix(6))
+    guard telemetrySubscriptionKeys[prefix] == publicKey else { return nil }
+    return telemetryLeases[prefix]?.expiresAt
   }
 
   private func installTelemetryPushForwarder(publicKey: Data, subscription: TelemetrySubscription) async {
@@ -87,8 +116,10 @@ public extension MeshCoreSession {
       if case let .binaryResponse(tag, _) = event { return tag == subscription.pushTag }
       return false
     })
+    guard telemetryLeases[subscription.publicKeyPrefix] == subscription else { return }
     telemetryPushTasks[subscription.publicKeyPrefix] = Task { [weak self] in
       for await event in events {
+        guard !Task.isCancelled, Date() < subscription.expiresAt else { return }
         guard case let .binaryResponse(tag, data) = event,
               let response = Parsers.TelemetryResponse.parseSubscriptionPush(
                 tag: tag,
@@ -140,6 +171,17 @@ public extension MeshCoreSession {
     }
   }
 
+  /// Like requestStatus, with request-scoped route metadata. Operator
+  /// probes can disable automatic retransmissions to bound airtime.
+  func requestStatus(from publicKey: Data, type: ContactType, evidence: BinaryRouteEvidence,
+                     retry: Bool = true) async throws -> StatusResponse {
+    try requireFullPublicKey(publicKey, operation: "requestStatus")
+    let layout: StatusResponse.Layout = type == .room ? .roomServer : .repeater
+    return try await requestResponseSerializer.withSerialization { [self] in
+      try await performStatusRequest(from: publicKey, layout: layout, evidence: evidence, retry: retry)
+    }
+  }
+
   /// Requests status information from a remote contact using its contact type to
   /// select the correct firmware status layout.
   ///
@@ -156,13 +198,13 @@ public extension MeshCoreSession {
   /// matched by public-key prefix. `parseFromBinaryResponse` is the tag-matched fallback.
   private func performStatusRequest(
     from publicKey: Data,
-    layout: StatusResponse.Layout
+    layout: StatusResponse.Layout, evidence: BinaryRouteEvidence? = nil, retry: Bool = true
   ) async throws -> StatusResponse {
     let publicKeyPrefix = Data(publicKey.prefix(6))
     return try await performBinaryExchange(
       request: PacketBuilder.sendStatusRequest(to: publicKey),
       to: publicKey,
-      operation: "Status",
+      operation: "Status", evidence: evidence, retry: retry,
       matchRoutedEvent: { event in
         guard case let .statusResponse(response) = event,
               response.publicKeyPrefix == publicKeyPrefix else { return nil }
@@ -244,6 +286,15 @@ public extension MeshCoreSession {
     }
   }
 
+  /// Capture companion routing for this solicited telemetry exchange.
+  func requestTelemetry(from publicKey: Data, evidence: BinaryRouteEvidence,
+                        retry: Bool = true) async throws -> TelemetryResponse {
+    try requireFullPublicKey(publicKey, operation: "requestTelemetry")
+    return try await requestResponseSerializer.withSerialization { [self] in
+      try await performTelemetryRequest(from: publicKey, evidence: evidence, retry: retry)
+    }
+  }
+
   /// Send `request` and resolve the first matching `.binaryResponse` or
   /// `matchRoutedEvent` hit. Retransmits the same frame until a reply arrives or
   /// `binaryRequestOverallTimeout` elapses (`nil` retransmit interval disables
@@ -264,13 +315,14 @@ public extension MeshCoreSession {
     request: Data,
     to publicKey: Data,
     operation: String,
+    evidence: BinaryRouteEvidence? = nil, retry: Bool = true,
     matchRoutedEvent: (@Sendable (MeshEvent) -> Response?)? = nil,
     parseResponse: @escaping @Sendable (_ payload: Data, _ tag: Data) throws -> Response?
   ) async throws -> Response {
     let prefixHex = publicKey.prefix(6).map { String(format: "%02x", $0) }.joined()
     let startTime = ContinuousClock.now
     let overallTimeout = configuration.binaryRequestOverallTimeout
-    let retransmitFloor = configuration.binaryRequestRetransmitInterval
+    let retransmitFloor = retry ? configuration.binaryRequestRetransmitInterval : nil
     let cadence = BinaryExchangeCadence(minimumSeconds: retransmitFloor ?? 0)
 
     let floorDesc = retransmitFloor.map { String(format: "%.1f", $0) } ?? "off"
@@ -295,6 +347,7 @@ public extension MeshCoreSession {
 
           switch event {
           case let .messageSent(info):
+            await evidence?.observe(info.route)
             expectedTag = info.expectedAck
             acceptedMessageSent = true
             await cadence.applySuggestedTimeoutMs(info.suggestedTimeoutMs)
@@ -412,7 +465,7 @@ public extension MeshCoreSession {
   }
 
   /// Internal implementation of telemetry request, called within serialization.
-  private func performTelemetryRequest(from publicKey: Data) async throws -> TelemetryResponse {
+  private func performTelemetryRequest(from publicKey: Data, evidence: BinaryRouteEvidence? = nil, retry: Bool = true) async throws -> TelemetryResponse {
     let publicKeyPrefix = Data(publicKey.prefix(6))
     // CMD_SEND_TELEMETRY_REQ frame: [0x27][3 reserved zeros][pubkey32]. Firmware
     // zeros the reserved mask so ~payload[1] grants full env permissions (guests
@@ -420,9 +473,9 @@ public extension MeshCoreSession {
     return try await performBinaryExchange(
       request: PacketBuilder.getSelfTelemetry(destination: publicKey),
       to: publicKey,
-      operation: "Telemetry",
+      operation: "Telemetry", evidence: evidence, retry: retry,
       matchRoutedEvent: { event in
-        guard case let .telemetryResponse(response) = event,
+        guard case let .telemetryResponse(response) = event, !response.isPush,
               response.publicKeyPrefix == publicKeyPrefix else { return nil }
         return response
       }
@@ -701,5 +754,15 @@ private actor BinaryExchangeCadence {
     for waiter in ready {
       waiter.resume(returning: seconds)
     }
+  }
+}
+
+
+extension TelemetrySubscription {
+  /// Long leases renew one minute early. Short leases renew halfway through
+  /// their remaining time instead of sleeping past the confirmed expiry.
+  func renewalDelay(at now: Date) -> TimeInterval {
+    let remaining = max(0, expiresAt.timeIntervalSince(now))
+    return max(remaining / 2, remaining - 60)
   }
 }

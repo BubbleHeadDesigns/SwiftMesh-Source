@@ -14,6 +14,14 @@ import Observation
 @Observable
 final class WatchLocation: NSObject {
     private(set) var coordinate: CLLocationCoordinate2D?
+    private var lastFix: CLLocation?
+    var reportCoordinate: CLLocationCoordinate2D? {
+        guard !isDenied, let fix = lastFix, CLLocationCoordinate2DIsValid(fix.coordinate),
+              MECPReport.usableWatchFix(timestamp: fix.timestamp, accuracy: fix.horizontalAccuracy)
+        else { return nil }
+        return fix.coordinate
+    }
+
     /// Degrees clockwise from true north (magnetic if true isn't available).
     private(set) var heading: Double?
     private(set) var isDenied = false
@@ -67,7 +75,10 @@ extension WatchLocation: CLLocationManagerDelegate {
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard let latest = locations.last, latest.horizontalAccuracy >= 0 else { return }
         let coordinate = latest.coordinate
-        Task { @MainActor in self.coordinate = coordinate }
+        Task { @MainActor in
+            self.coordinate = coordinate
+            self.lastFix = latest
+        }
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
@@ -80,6 +91,7 @@ extension WatchLocation: CLLocationManagerDelegate {
         let status = manager.authorizationStatus
         Task { @MainActor in
             self.isDenied = status == .denied || status == .restricted
+            if self.isDenied { self.lastFix = nil }
             if status == .authorizedWhenInUse || status == .authorizedAlways, self.users > 0 {
                 self.manager.startUpdatingLocation()
             }

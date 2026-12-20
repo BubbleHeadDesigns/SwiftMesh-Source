@@ -78,7 +78,7 @@ struct Ed25519ToX25519Tests {
     var numBytes: size_t = 0
     let keyBytes = secretData.prefix(16)
 
-    ciphertext.withUnsafeMutableBytes { cPtr in
+    let status = ciphertext.withUnsafeMutableBytes { cPtr in
       plaintext.withUnsafeBytes { pPtr in
         keyBytes.withUnsafeBytes { kPtr in
           CCCrypt(
@@ -94,6 +94,7 @@ struct Ed25519ToX25519Tests {
         }
       }
     }
+    #expect(status == kCCSuccess)
     ciphertext = Data(ciphertext.prefix(numBytes))
 
     let symmetricKey = SymmetricKey(data: secretData)

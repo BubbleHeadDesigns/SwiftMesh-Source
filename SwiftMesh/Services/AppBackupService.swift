@@ -5,9 +5,9 @@
 //  A versioned, portable backup of SwiftMesh-owned SwiftData records. The
 //  node's own identity/private key and firmware settings live on the
 //  companion and are not exported. Channel records ARE exported with their
-//  shared secret (`secretHex`, in the clear) — a restored backup has to be
-//  able to decrypt channel traffic again — so the file is sensitive and the
-//  UI says so (Settings › Data Management, User Guide). Repeater admin
+//  shared secret. This service handles the inner JSON, including legacy
+//  imports. BackupPasswordSheet seals new exports with BackupEnvelope
+//  before the file exporter receives them. Repeater admin
 //  passwords are kept in the Keychain and are not included.
 //
 
@@ -44,26 +44,51 @@ struct SwiftMeshBackupDocument: FileDocument {
 
 @MainActor
 enum AppBackupService {
-    private static let currentVersion = 7
+    private static let currentVersion = 8
+
+    /// Avoid materializing the entire SwiftData history alongside the
+    /// export records. Unsaved inserts and edits must be included as well.
+    private static func records<Model: PersistentModel, Record>(
+        _ type: Model.Type, in context: ModelContext, convert: (Model) -> Record
+    ) throws -> [Record] {
+        var query = FetchDescriptor<Model>()
+        if context.hasChanges {
+            return try context.fetch(query).map(convert)
+        }
+        query.includePendingChanges = false
+        let batch = 256
+        let rows = try context.fetch(query, batchSize: batch)
+        var result: [Record] = []
+        result.reserveCapacity(rows.count)
+        for start in stride(from: 0, to: rows.count, by: batch) {
+            autoreleasepool {
+                for index in start..<min(start + batch, rows.count) {
+                    result.append(convert(rows[index]))
+                }
+            }
+        }
+        return result
+    }
 
     static func makeDocument(from context: ModelContext) throws -> SwiftMeshBackupDocument {
         let backup = SwiftMeshBackup(
             version: currentVersion,
             createdAt: .now,
             profiles: try context.fetch(FetchDescriptor<DeviceProfile>()).map(DeviceProfileRecord.init),
-            contacts: try context.fetch(FetchDescriptor<PersistedContact>()).map(ContactRecord.init),
+            contacts: try records(PersistedContact.self, in: context, convert: ContactRecord.init),
             waypoints: try context.fetch(FetchDescriptor<MapWaypoint>()).map(MapWaypointRecord.init),
-            trackPoints: try context.fetch(FetchDescriptor<LocationTrackPoint>()).map(LocationTrackPointRecord.init),
-            heatmapSamples: try context.fetch(FetchDescriptor<HeatmapSample>()).map(HeatmapSampleRecord.init),
+            trackPoints: try records(LocationTrackPoint.self, in: context, convert: LocationTrackPointRecord.init),
+            heatmapSamples: try records(HeatmapSample.self, in: context, convert: HeatmapSampleRecord.init),
             channels: try context.fetch(FetchDescriptor<PersistedChannel>()).map(ChannelRecord.init),
-            messages: try context.fetch(FetchDescriptor<PersistedMessage>()).map(MessageRecord.init),
+            messages: try records(PersistedMessage.self, in: context, convert: MessageRecord.init),
             mutedPeers: try context.fetch(FetchDescriptor<MutedPeer>()).map(MutedPeerRecord.init),
             conversationFlags: try context.fetch(FetchDescriptor<ConversationFlag>()).map(ConversationFlagRecord.init),
             mecpIncidents: try context.fetch(FetchDescriptor<MECPIncident>()).map(MECPIncidentRecord.init),
-            rxLogEntries: try context.fetch(FetchDescriptor<PersistedRxLogEntry>()).map(RxLogRecord.init),
+            rxLogEntries: try records(PersistedRxLogEntry.self, in: context, convert: RxLogRecord.init),
             channelSenderFilters: try context.fetch(FetchDescriptor<ChannelSenderFilter>()).map(ChannelSenderFilterRecord.init),
             channelSenderWatches: try context.fetch(FetchDescriptor<ChannelSenderWatch>()).map(ChannelSenderWatchRecord.init),
             contactGroups: try context.fetch(FetchDescriptor<ContactGroup>()).map(ContactGroupRecord.init),
+            scheduledMessages: try context.fetch(FetchDescriptor<ScheduledMessage>()).map(ScheduledMessageRecord.init),
             settings: AppSettingsRecord()
         )
         return SwiftMeshBackupDocument(data: try JSONEncoder.swiftMesh.encode(backup))
@@ -71,32 +96,77 @@ enum AppBackupService {
 
     static func summary(for data: Data) throws -> String {
         let backup = try decode(data)
-        return "Backup from \(backup.createdAt.formatted(date: .abbreviated, time: .shortened)): \(backup.profiles.count) devices, \(backup.contacts.count) contacts, \(backup.waypoints?.count ?? 0) waypoints, \(backup.trackPoints?.count ?? 0) track points, \(backup.heatmapSamples?.count ?? 0) heatmap samples, \(backup.channels.count) channels, and \(backup.messages.count) messages."
+        let unknown = backup.messages.lazy.filter {
+            $0.isOutgoing && !$0.isDeletedLocally && $0.kindRawValue == MessageKind.channel.rawValue &&
+                $0.originalChannelFingerprint == nil
+        }.count
+        let notice = switch unknown {
+        case 0: ""
+        case 1: " One outgoing channel message lacks its original key fingerprint and can’t be resent."
+        default: " \(unknown) outgoing channel messages lack their original key fingerprints and can’t be resent."
+        }
+        func count(_ value: Int, _ noun: String) -> String {
+            "\(value) \(noun)\(value == 1 ? "" : "s")"
+        }
+        let items = [
+            count(backup.profiles.count, "device"),
+            count(backup.contacts.count, "contact"),
+            count(backup.waypoints?.count ?? 0, "waypoint"),
+            count(backup.trackPoints?.count ?? 0, "track point"),
+            count(backup.heatmapSamples?.count ?? 0, "heatmap sample"),
+            count(backup.channels.count, "channel")
+        ].joined(separator: ", ")
+        let messages = count(backup.messages.count, "message")
+        let scheduled = count(backup.scheduledMessages?.count ?? 0, "scheduled message")
+        return "Backup from \(backup.createdAt.formatted(date: .abbreviated, time: .shortened)): \(items), and \(messages). Restoring replaces the outgoing schedule with \(scheduled). Restored messages must be scheduled again before they can send."
+            + notice
     }
 
-    static func restore(_ data: Data, into context: ModelContext) throws {
+    static func restore(_ data: Data, into source: ModelContext) throws {
         let backup = try decode(data)
 
-        try context.delete(model: PersistedRxLogEntry.self)
-        try context.delete(model: PersistedMessage.self)
-        try context.delete(model: MessageReaction.self)
-        try context.delete(model: PersistedChannel.self)
-        try context.delete(model: ChannelSenderFilter.self)
-        try context.delete(model: ChannelSenderWatch.self)
-        try context.delete(model: MutedPeer.self)
-        try context.delete(model: ConversationFlag.self)
-        try context.delete(model: MECPIncident.self)
-        try context.delete(model: PersistedContact.self)
-        try context.delete(model: ContactGroup.self)
-        try context.delete(model: MapWaypoint.self)
-        try context.delete(model: LocationTrackPoint.self)
-        try context.delete(model: HeatmapSample.self)
-        try context.delete(model: DeviceProfile.self)
-        // No save here. `delete(model:)` only schedules the removal for the
-        // next save (per the SwiftData docs), so deferring the single
-        // `save()` to the end makes the wipe and the re-insert one
-        // transaction: a failure while inserting rolls back to the
-        // pre-restore data instead of leaving an empty store behind.
+        if source.hasChanges { try source.save() }
+        try withRestoreContext(in: source.container) { context in
+            try replaceRecords(with: backup, in: context)
+        }
+        backup.settings?.apply()
+    }
+
+    static func withRestoreContext(in container: ModelContainer, _ changes: (ModelContext) throws -> Void) throws {
+        let context = ModelContext(container)
+        context.autosaveEnabled = false
+        do {
+            try changes(context)
+            try context.save()
+        } catch {
+            context.rollback()
+            throw error
+        }
+    }
+
+    // Bulk deletes can reach the store immediately. Register each deletion in
+    // the restore context so failures before its single save can roll back.
+    static func deleteForRestore<Model: PersistentModel>(_ type: Model.Type, in context: ModelContext) throws {
+        for record in try context.fetch(FetchDescriptor<Model>()) { context.delete(record) }
+    }
+
+    private static func replaceRecords(with backup: SwiftMeshBackup, in context: ModelContext) throws {
+        try deleteForRestore(ScheduledMessage.self, in: context)
+        try deleteForRestore(PersistedRxLogEntry.self, in: context)
+        try deleteForRestore(PersistedMessage.self, in: context)
+        try deleteForRestore(MessageReaction.self, in: context)
+        try deleteForRestore(PersistedChannel.self, in: context)
+        try deleteForRestore(ChannelSenderFilter.self, in: context)
+        try deleteForRestore(ChannelSenderWatch.self, in: context)
+        try deleteForRestore(MutedPeer.self, in: context)
+        try deleteForRestore(ConversationFlag.self, in: context)
+        try deleteForRestore(MECPIncident.self, in: context)
+        try deleteForRestore(PersistedContact.self, in: context)
+        try deleteForRestore(ContactGroup.self, in: context)
+        try deleteForRestore(MapWaypoint.self, in: context)
+        try deleteForRestore(LocationTrackPoint.self, in: context)
+        try deleteForRestore(HeatmapSample.self, in: context)
+        try deleteForRestore(DeviceProfile.self, in: context)
 
         for record in backup.profiles {
             context.insert(DeviceProfile(
@@ -109,6 +179,13 @@ enum AppBackupService {
                 autoConnectOnLaunch: record.autoConnectOnLaunch,
                 isFavorite: record.isFavorite
             ))
+        }
+        for record in backup.scheduledMessages ?? [] {
+            let entry = ScheduledMessage(id: record.id, deviceProfileID: record.deviceProfileID,
+                                         threadID: record.threadID, text: record.text,
+                                         scheduledAt: record.scheduledAt, createdAt: record.createdAt)
+            entry.restoredForReview = true
+            context.insert(entry)
         }
         for record in backup.contactGroups ?? [] {
             context.insert(ContactGroup(
@@ -195,10 +272,13 @@ enum AppBackupService {
                 isRead: record.isRead,
                 isDeletedLocally: record.isDeletedLocally,
                 isBookmarked: record.isBookmarked ?? false,
+                isMention: record.isMention ?? false,
                 imageData: record.imageData.flatMap { Data(base64Encoded: $0) },
                 imageTransferID: record.imageTransferID,
                 reactions: reactions
             )
+            message.isKeywordFiltered = record.isKeywordFiltered ?? false
+            message.channelFingerprint = record.originalChannelFingerprint
             message.observedRepeaterPublicKeysStorage = record.observedRepeaterPublicKeysStorage ?? ""
             message.linkPreviewTitle = record.linkPreviewTitle
             message.linkPreviewURL = record.linkPreviewURL
@@ -263,13 +343,7 @@ enum AppBackupService {
                 normalizedName: record.normalizedName
             ))
         }
-        do {
-            try context.save()
-        } catch {
-            context.rollback()
-            throw error
-        }
-        backup.settings?.apply()
+
     }
 
     private static func decode(_ data: Data) throws -> SwiftMeshBackup {
@@ -309,9 +383,28 @@ private struct SwiftMeshBackup: Codable {
     let channelSenderWatches: [ChannelSenderWatchRecord]?
     /// Version 7+.
     let contactGroups: [ContactGroupRecord]?
+    let scheduledMessages: [ScheduledMessageRecord]?
     /// Optional to keep version-one exports restorable. Those files predate
     /// backup of `@AppStorage` preferences and intentionally leave them alone.
     let settings: AppSettingsRecord?
+}
+
+private struct ScheduledMessageRecord: Codable {
+    let id: UUID
+    let deviceProfileID: String
+    let threadID: String
+    let text: String
+    let scheduledAt: Date
+    let createdAt: Date
+
+    init(_ message: ScheduledMessage) {
+        id = message.id
+        deviceProfileID = message.deviceProfileID
+        threadID = message.threadID
+        text = message.text
+        scheduledAt = message.scheduledAt
+        createdAt = message.createdAt
+    }
 }
 
 private struct AppSettingsRecord: Codable {
@@ -433,13 +526,36 @@ private struct ChannelSenderWatchRecord: Codable {
 private struct MessageReactionRecord: Codable { let emoji: String; let addedAt: Date; init(_ value: MessageReaction) { emoji = value.emoji; addedAt = value.addedAt } }
 
 private struct MessageRecord: Codable {
+    // Optional for older archives. Never infer the past audience from a
+    // channel record exported later, after the slot may have changed.
+    let channelFingerprint: String?
+    // Older backups predate these per-message visibility and alert flags.
+    let isMention: Bool?
+    let isKeywordFiltered: Bool?
+
+    var originalChannelFingerprint: Data? {
+        guard isOutgoing, kindRawValue == MessageKind.channel.rawValue, channelIndex != nil,
+              let channelFingerprint, channelFingerprint.utf8.count == 44,
+              let digest = Data(base64Encoded: channelFingerprint), digest.count == 32 else { return nil }
+        return digest
+    }
+
     let id: UUID; let deviceProfileID: String; let kindRawValue: String; let peerPublicKeyHex: String?; let channelIndex: UInt8?; let senderPublicKeyPrefixHex: String?
     let roomAuthorPrefixHex: String?
     let text: String; let textTypeRawValue: UInt8; let senderTimestamp: Date; let receivedAt: Date; let isOutgoing: Bool
     let deliveryStatusRawValue: String; let expectedAckHex: String?; let snr: Double?; let rssi: Int?; let pathLength: UInt8?; let pathHopsHex: String?
     let heardRepeats: Int; let observedRepeaterNamesStorage: String?; let observedRepeaterPublicKeysStorage: String?; let retryCount: Int; let isRead: Bool; let isDeletedLocally: Bool; let isBookmarked: Bool?; let imageData: String?; let imageTransferID: UUID?
     let linkPreviewTitle: String?; let linkPreviewURL: String?; let linkPreviewImageURL: String?; let reactions: [MessageReactionRecord]
-    init(_ value: PersistedMessage) { id = value.id; deviceProfileID = value.deviceProfileID; kindRawValue = value.kindRawValue; peerPublicKeyHex = value.peerPublicKeyHex; channelIndex = value.channelIndex; senderPublicKeyPrefixHex = value.senderPublicKeyPrefixHex; roomAuthorPrefixHex = value.roomAuthorPrefixHex; text = value.text; textTypeRawValue = value.textTypeRawValue; senderTimestamp = value.senderTimestamp; receivedAt = value.receivedAt; isOutgoing = value.isOutgoing; deliveryStatusRawValue = value.deliveryStatusRawValue; expectedAckHex = value.expectedAckHex; snr = value.snr; rssi = value.rssi; pathLength = value.pathLength; pathHopsHex = value.pathHopsHex; heardRepeats = value.heardRepeats; observedRepeaterNamesStorage = value.observedRepeaterNamesStorage; observedRepeaterPublicKeysStorage = value.observedRepeaterPublicKeysStorage; retryCount = value.retryCount; isRead = value.isRead; isDeletedLocally = value.isDeletedLocally; isBookmarked = value.isBookmarked; imageData = value.imageData?.base64EncodedString(); imageTransferID = value.imageTransferID; linkPreviewTitle = value.linkPreviewTitle; linkPreviewURL = value.linkPreviewURL; linkPreviewImageURL = value.linkPreviewImageURL; reactions = value.reactions.map(MessageReactionRecord.init) }
+    init(_ value: PersistedMessage) {
+        isMention = value.isMention
+        isKeywordFiltered = value.isKeywordFiltered
+        if value.isOutgoing, value.kind == .channel, value.channelIndex != nil,
+           let digest = value.channelFingerprint, digest.count == 32 {
+            channelFingerprint = digest.base64EncodedString()
+        } else {
+            channelFingerprint = nil
+        }
+        id = value.id; deviceProfileID = value.deviceProfileID; kindRawValue = value.kindRawValue; peerPublicKeyHex = value.peerPublicKeyHex; channelIndex = value.channelIndex; senderPublicKeyPrefixHex = value.senderPublicKeyPrefixHex; roomAuthorPrefixHex = value.roomAuthorPrefixHex; text = value.text; textTypeRawValue = value.textTypeRawValue; senderTimestamp = value.senderTimestamp; receivedAt = value.receivedAt; isOutgoing = value.isOutgoing; deliveryStatusRawValue = value.deliveryStatusRawValue; expectedAckHex = value.expectedAckHex; snr = value.snr; rssi = value.rssi; pathLength = value.pathLength; pathHopsHex = value.pathHopsHex; heardRepeats = value.heardRepeats; observedRepeaterNamesStorage = value.observedRepeaterNamesStorage; observedRepeaterPublicKeysStorage = value.observedRepeaterPublicKeysStorage; retryCount = value.retryCount; isRead = value.isRead; isDeletedLocally = value.isDeletedLocally; isBookmarked = value.isBookmarked; imageData = value.imageData?.base64EncodedString(); imageTransferID = value.imageTransferID; linkPreviewTitle = value.linkPreviewTitle; linkPreviewURL = value.linkPreviewURL; linkPreviewImageURL = value.linkPreviewImageURL; reactions = value.reactions.map(MessageReactionRecord.init) }
 }
 
 private struct MutedPeerRecord: Codable { let deviceProfileID: String; let peerPublicKeyHex: String; let mutedAt: Date; let notificationLevelRawValue: String; init(_ value: MutedPeer) { deviceProfileID = value.deviceProfileID; peerPublicKeyHex = value.peerPublicKeyHex; mutedAt = value.mutedAt; notificationLevelRawValue = value.notificationLevelRawValue } }
@@ -470,7 +586,7 @@ private extension JSONEncoder {
     static let swiftMesh: JSONEncoder = {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return encoder
     }()
 }

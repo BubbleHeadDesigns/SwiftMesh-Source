@@ -4,6 +4,7 @@
 //
 
 import Testing
+import SwiftData
 import Foundation
 import MeshCore
 @testable import SwiftMesh
@@ -31,7 +32,7 @@ struct TelemetryHistoryTests {
         #expect(RepeaterAdminService.summarizeLinkCheck(attempts: 3, roundTrips: [], lastReply: nil).averageRoundTrip == nil)
     }
 
-    @Test func snrColorBands() {
+    @MainActor @Test func snrColorBands() {
         #expect(NeighbourSNRMapView.color(forSNR: 7) == .green)
         #expect(NeighbourSNRMapView.color(forSNR: 1) == .yellow)
         #expect(NeighbourSNRMapView.color(forSNR: -6) == .red)
@@ -53,5 +54,53 @@ struct ContactSyncCountCheckTests {
         #expect(RepeaterAdminService.isErrorReply("Err - not empty"))
         #expect(!RepeaterAdminService.isErrorReply("OK - clock set: 18:30 - 30/11/2026 UTC"))
         #expect(!RepeaterAdminService.isErrorReply("OK - (flood allowed)"))
+    }
+}
+
+extension TelemetryHistoryTests {
+    @MainActor @Test func recordedObservationsRespectMeasurementTimeAndRetention() throws {
+        let store = try ModelContainer(for: TelemetrySample.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let history = TelemetryHistoryStore(modelContext: store.mainContext)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let key = Data(repeating: 0xab, count: 6)
+        func record(_ date: Date?, value: UInt8) {
+            let frame = TelemetryResponse(publicKeyPrefix: key, tag: nil, rawData: Data([1, 0x67, 0, value]),
+                                          timestamp: date, isPush: date != nil)
+            history.record(frame, deviceProfileID: "a", at: now)
+        }
+        record(nil, value: 200)
+        record(now.addingTimeInterval(-86400), value: 210)
+        record(now.addingTimeInterval(-TelemetryHistoryStore.retention), value: 220)
+        record(now.addingTimeInterval(-TelemetryHistoryStore.retention - 1), value: 230)
+        record(now.addingTimeInterval(1), value: 240)
+        let samples = try ModelContext(store).fetch(FetchDescriptor<TelemetrySample>(sortBy: [SortDescriptor(\.timestamp)]))
+        #expect(samples.map(\.value) == [22, 21, 20])
+        #expect(samples.allSatisfy { $0.deviceProfileID == "a" && $0.nodeKeyPrefixHex == "abababababab" && $0.unit == "°C" })
+        let day = TelemetryHistoryStore.visible(samples, duration: 86400, now: now)
+        #expect(day.map(\.value) == [21, 20])
+        #expect(day.last?.timestamp == now)
+    }
+
+    @MainActor @Test func delayedPushCannotReplaceLatestOrPromoteFutureReadings() {
+        let now = Date.now
+        func frame(_ offset: Double) -> TelemetryResponse {
+            TelemetryResponse(publicKeyPrefix: Data(repeating: 1, count: 6), tag: nil,
+                              rawData: Data(), timestamp: now.addingTimeInterval(offset), isPush: true)
+        }
+        #expect(DiagnosticsService.shouldDisplayPush(frame(-2), after: frame(-3), now: now))
+        #expect(!DiagnosticsService.shouldDisplayPush(frame(-3), after: frame(-2), now: now))
+        #expect(!DiagnosticsService.shouldDisplayPush(frame(1), after: nil, now: now))
+        #expect(!DiagnosticsService.shouldDisplayPush(frame(-3_000_000), after: nil, now: now))
+    }
+
+    @MainActor @Test func invalidNumbersAndLegacyFutureRowsStayOutOfCharts() {
+        let points = [Double.nan, .infinity, -.infinity, 1].map {
+            LPPDataPoint(channel: 1, type: .voltage, value: .float($0))
+        }
+        let now = Date.now
+        let samples = TelemetryHistoryStore.samples(from: points, deviceProfileID: "a", nodeKeyPrefixHex: "b",
+                                                    timestamp: now.addingTimeInterval(60))
+        #expect(samples.map(\.value) == [1])
+        #expect(TelemetryHistoryStore.visible(samples, duration: 86400, now: now).isEmpty)
     }
 }

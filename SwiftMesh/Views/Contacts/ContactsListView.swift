@@ -443,6 +443,7 @@ struct ContactsListView: View {
             }
             .refreshable { await refreshFromDevice() }
             .navigationTitle("Contacts")
+            .connectionMenuToolbar()
             #if os(iOS)
             // See ChatsListView's identical fix — this NavigationStack sits
             // below the custom ConnectionStatusBar, so large-title mode

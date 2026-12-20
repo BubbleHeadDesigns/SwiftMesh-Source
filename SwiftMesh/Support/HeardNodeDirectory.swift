@@ -113,18 +113,21 @@ final class HeardNodeDirectory {
             guard let name = advert.name else { return }
             entry = Entry(publicKeyHex: advert.publicKeyHex, name: name, typeRawValue: advert.typeRawValue, lastHeard: date)
         }
-        guard var updated = entry else { return }
+        // Equal timestamps are possible when several copies arrive in one batch.
+        guard var updated = entry, date >= updated.lastHeard else { return }
         if let name = advert.name { updated.name = name }
         updated.typeRawValue = advert.typeRawValue
         if let latitude = advert.latitude, let longitude = advert.longitude {
             updated.latitude = latitude
             updated.longitude = longitude
         }
-        if let hopCount {
-            let sameAdvert = date.timeIntervalSince(updated.lastHeard) < 30
-            updated.hopCount = sameAdvert ? min(updated.hopCount ?? hopCount, hopCount) : hopCount
+        if date.timeIntervalSince(updated.lastHeard) >= 30 {
+            // A new direct-routed advert supplies no flood hop estimate.
+            updated.hopCount = hopCount
+        } else if let hopCount {
+            updated.hopCount = min(updated.hopCount ?? hopCount, hopCount)
         }
-        updated.lastHeard = max(updated.lastHeard, date)
+        updated.lastHeard = date
         let previous = entries[advert.publicKeyHex]
         guard updated != previous else { return }
         entries[advert.publicKeyHex] = updated
@@ -142,7 +145,10 @@ final class HeardNodeDirectory {
     }
 
     private func trimToCapacity() {
-        let keep = entries.values.sorted { $0.lastHeard > $1.lastHeard }.prefix(Self.capacity)
+        let history = RouteHistory.shared
+        let keep = DiscoveryRanking.retained(Array(entries.values), limit: Self.capacity,
+            routes: history.routes, here: history.retentionOrigin, now: .now)
+        revision += 1
         entries = Dictionary(uniqueKeysWithValues: keep.map { ($0.publicKeyHex, $0) })
     }
 
@@ -157,6 +163,7 @@ final class HeardNodeDirectory {
         entries = Dictionary(decoded.filter { $0.lastHeard > cutoff }.map { ($0.publicKeyHex, $0) }, uniquingKeysWith: { a, b in
             a.lastHeard > b.lastHeard ? a : b
         })
+        if entries.count > Self.capacity { trimToCapacity() }
     }
 
     /// Coalesces a burst of adverts into one write, at most every 5 s. The
@@ -175,12 +182,8 @@ final class HeardNodeDirectory {
 
     private func save() {
         guard let fileURL else { return }
-        var list = entries.values.sorted { $0.lastHeard > $1.lastHeard }
-        if list.count > Self.capacity {
-            list = Array(list.prefix(Self.capacity))
-            entries = Dictionary(uniqueKeysWithValues: list.map { ($0.publicKeyHex, $0) })
-        }
-        let payload = list
+        if entries.count > Self.capacity { trimToCapacity() }
+        let payload = Array(entries.values)
         Task.detached(priority: .utility) {
             guard let data = try? JSONEncoder().encode(payload) else { return }
             try? data.write(to: fileURL, options: .atomic)

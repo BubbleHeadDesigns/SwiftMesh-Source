@@ -1,4 +1,3 @@
-// Modified 2026-12-20 by BubbleHead Designs for source distribution (synthetic test fixtures).
 //
 //  ContactImportViewTests.swift
 //  SwiftMeshTests
@@ -125,5 +124,26 @@ struct ContactLinkAdderTests {
         let full = ContactLinkAdder.message(for: MeshCoreError.deviceError(code: 3))
         #expect(full.contains("contact list is full"))
         #expect(!full.contains("deviceError"))
+    }
+}
+
+@MainActor
+@Suite("Contact snapshot replay")
+struct ContactSnapshotReplayTests {
+    @Test func mirrorsLiveChangesDuringLargeSnapshot() throws {
+        let date = Date.now
+        let contacts = (0..<512).map { index in
+            let key = Data([UInt8(index / 256), UInt8(index % 256)] + Array(repeating: 0, count: 30))
+            return MeshContact(id: String(index), publicKey: key, type: .chat, flags: [], outPathLength: 0,
+                               outPath: Data(), advertisedName: "Radio", lastAdvertisement: date,
+                               latitude: 0, longitude: 0, lastModified: date)
+        }
+        var mirrored = Dictionary(uniqueKeysWithValues: contacts.map { ($0.publicKey, $0) })
+        let first = try #require(contacts.first)
+        #expect(ContactSyncService.needsReplay(.contactDeleted(publicKey: first.publicKey), mirrored: &mirrored))
+        #expect(ContactSyncService.needsReplay(.contact(first), mirrored: &mirrored))
+        let redundant = contacts.dropFirst().filter { ContactSyncService.needsReplay(.contact($0), mirrored: &mirrored) }
+        #expect(redundant.isEmpty)
+        #expect(mirrored.isEmpty)
     }
 }

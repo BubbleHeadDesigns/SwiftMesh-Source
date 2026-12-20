@@ -77,9 +77,16 @@ extension View {
     /// Puts the accent wash behind this List or Form. Apply it to a tab's
     /// root list itself, inside its NavigationStack, so screens pushed from
     /// it keep the standard background.
+    /// On the Mac lists keep the standard window background: a coloured
+    /// wash behind a sidebar-style column read as an iPhone screen.
+    @ViewBuilder
     func meshScreenBackground() -> some View {
+        #if os(macOS)
+        self
+        #else
         scrollContentBackground(.hidden)
             .background { MeshScreenBackground() }
+        #endif
     }
 }
 

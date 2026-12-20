@@ -1,4 +1,3 @@
-// Modified 2026-12-20 by BubbleHead Designs for source distribution (synthetic test fixtures).
 //
 //  RoomAnnouncementTests.swift
 //  SwiftMeshTests

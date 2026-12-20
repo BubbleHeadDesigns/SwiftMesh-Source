@@ -66,12 +66,284 @@ enum InboxFilter: String, CaseIterable, Identifiable {
     }
 }
 
-private struct ConversationStats {
+struct ConversationStats {
     var lastMessage: PersistedMessage?
     var unreadCount = 0
-    var hasUnreadMention = false
-    var matchesSearch = false
+    var unreadMentions = 0
+    var hasUnreadMention: Bool { unreadMentions > 0 }
 }
+
+/// Keep one preview per thread and only the identities needed to reverse
+/// unread contributions. No second copy of message text or attachments.
+@MainActor
+final class ConversationIndex {
+    private struct Unread: Sendable {
+        let thread: String
+        let mention: Bool
+    }
+
+    private weak var context: ModelContext?
+    private var profile: String?
+    private var unread: [PersistentIdentifier: Unread] = [:]
+    private var previews: [PersistentIdentifier: (thread: String, date: Date)] = [:]
+    private var search: (term: String, threads: Set<String>)?
+    private(set) var stats: [String: ConversationStats] = [:]
+
+    func invalidate() {
+        revision &+= 1
+        profile = nil
+        search = nil
+    }
+
+    private func include(_ row: PersistedMessage) {
+        let thread = row.threadID
+        var entry = stats[thread] ?? ConversationStats()
+        if !row.isRead && !row.isOutgoing {
+            unread[row.persistentModelID] = Unread(thread: thread, mention: row.isMention)
+            entry.unreadCount += 1
+            if row.isMention { entry.unreadMentions += 1 }
+        }
+        // Use the same tie break as the transcript and global search.
+        if let latest = entry.lastMessage {
+            if row.receivedAt > latest.receivedAt || (row.receivedAt == latest.receivedAt && row.id < latest.id) {
+                previews.removeValue(forKey: latest.persistentModelID)
+                entry.lastMessage = row
+            }
+        } else {
+            entry.lastMessage = row
+        }
+        if entry.lastMessage === row {
+            previews[row.persistentModelID] = (thread, row.receivedAt)
+        }
+        stats[thread] = entry
+    }
+
+    private var channelIndices = Set<UInt8>()
+
+    private var revision: UInt64 = 0
+
+    private struct Snapshot: Sendable {
+        struct Thread: Sendable {
+            var latest: PersistentIdentifier
+            var count = 0
+            var mentions = 0
+        }
+        var threads: [String: Thread] = [:]
+        var unread: [PersistentIdentifier: Unread] = [:]
+
+        // Rows arrive newest first, with a UUID tie break. The separate
+        // channel lookup can supply a more recent read or outgoing preview.
+        mutating func append(_ row: PersistedMessage, preview: Bool = false) {
+            let key = row.threadID
+            if preview || threads[key] == nil {
+                threads[key, default: Thread(latest: row.persistentModelID)].latest = row.persistentModelID
+            }
+            guard !row.isRead, !row.isOutgoing else { return }
+            unread[row.persistentModelID] = Unread(thread: key, mention: row.isMention)
+            threads[key]?.count += 1
+            if row.isMention { threads[key]?.mentions += 1 }
+        }
+    }
+
+    /// Keep SwiftData models in their own context. Only IDs, counts and
+    /// thread keys cross back to the main actor.
+    func load(profileID: String, channels: Set<UInt8>, in context: ModelContext) async throws {
+        try Task.checkCancellation()
+        let pending = Self.hasPendingMessages(context)
+        guard pending || profile != profileID || self.context !== context || channelIndices != channels else { return }
+        invalidate()
+        let ticket = revision
+        let snapshot: Snapshot
+        if pending {
+            snapshot = try Self.build(profileID: profileID, channels: channels, in: context)
+        } else {
+            let container = context.container
+            let worker = Task.detached(priority: .userInitiated) {
+                try Self.build(profileID: profileID, channels: channels, in: ModelContext(container))
+            }
+            snapshot = try await withTaskCancellationHandler {
+                try await worker.value
+            } onCancel: {
+                worker.cancel()
+            }
+        }
+        try Task.checkCancellation()
+        guard revision == ticket else { throw CancellationError() }
+        var next: [String: ConversationStats] = [:]
+        var latest: [PersistentIdentifier: (thread: String, date: Date)] = [:]
+        for (key, entry) in snapshot.threads {
+            guard let row = context.model(for: entry.latest) as? PersistedMessage,
+                  !row.isDeleted, row.deviceProfileID == profileID else { throw CancellationError() }
+            next[key] = ConversationStats(lastMessage: row, unreadCount: entry.count, unreadMentions: entry.mentions)
+            latest[entry.latest] = (key, row.receivedAt)
+        }
+        self.context = context
+        channelIndices = channels
+        stats = next
+        previews = latest
+        unread = snapshot.unread
+        // Pending identifiers change when the owning context saves.
+        if !pending { profile = profileID }
+    }
+
+    private nonisolated static func hasPendingMessages(_ context: ModelContext) -> Bool {
+        guard context.hasChanges else { return false }
+        return context.insertedModelsArray.contains { $0 is PersistedMessage } ||
+            context.changedModelsArray.contains { $0 is PersistedMessage } ||
+            context.deletedModelsArray.contains { $0 is PersistedMessage }
+    }
+
+    // Bound temporary Foundation objects as well as SwiftData's batch size.
+    private nonisolated static func visit(_ request: FetchDescriptor<PersistedMessage>, in context: ModelContext,
+                                          until done: (PersistedMessage) -> Bool) throws {
+        if hasPendingMessages(context) {
+            for row in try context.fetch(request) {
+                try Task.checkCancellation()
+                if done(row) { return }
+            }
+            return
+        }
+        var query = request
+        query.includePendingChanges = false
+        let size = 256
+        let rows = try context.fetch(query, batchSize: size)
+        for start in stride(from: 0, to: rows.count, by: size) {
+            let finished = try autoreleasepool {
+                for i in start..<min(start + size, rows.count) {
+                    try Task.checkCancellation()
+                    if done(rows[i]) { return true }
+                }
+                return false
+            }
+            if finished { return }
+        }
+    }
+
+    private nonisolated static func build(profileID: String, channels: Set<UInt8>,
+                                          in context: ModelContext) throws -> Snapshot {
+        try Task.checkCancellation()
+        var snapshot = Snapshot()
+        let channelKind = MessageKind.channel.rawValue
+        let visible = #Predicate<PersistedMessage> {
+            $0.deviceProfileID == profileID && !$0.isDeletedLocally && !$0.isKeywordFiltered
+        }
+        let order = [SortDescriptor(\PersistedMessage.receivedAt, order: .reverse), SortDescriptor(\PersistedMessage.id)]
+        // Direct peers can be absent from contacts. Discover them and rooms
+        // from history, but only visit unread incoming rows for channels.
+        let query = FetchDescriptor<PersistedMessage>(predicate: #Predicate {
+            visible.evaluate($0) && ($0.kindRawValue != channelKind || (!$0.isRead && !$0.isOutgoing))
+        }, sortBy: order)
+        try visit(query, in: context) { row in
+            snapshot.append(row)
+            return false
+        }
+        // A channel preview can be read or outgoing. Its unread incoming
+        // rows already contributed above, including the preview if unread.
+        for index in channels {
+            try Task.checkCancellation()
+            var latest = FetchDescriptor<PersistedMessage>(predicate: #Predicate {
+                visible.evaluate($0) && $0.channelIndex == index && $0.kindRawValue == channelKind
+            }, sortBy: order)
+            latest.fetchLimit = 1
+            if let row = try context.fetch(latest).first, row.isRead || row.isOutgoing {
+                snapshot.append(row, preview: true)
+            }
+        }
+        return snapshot
+    }
+
+    /// Apply same-context changes by permanent ID at save time.
+    /// If a preview disappears or moves, the next refresh must rediscover
+    /// its predecessor. Unknown and other-context saves are conservative.
+    func receive(_ note: Notification) {
+        let entities = note.savedEntityNames
+        guard !entities.isEmpty else { invalidate(); return }
+        guard entities.contains("PersistedMessage") else { return }
+        revision &+= 1
+        guard let profile, let context else { return }
+        search = nil
+        guard note.object as? ModelContext === context else { invalidate(); return }
+        var changed = Set<PersistentIdentifier>()
+        for key in [ModelContext.NotificationKey.insertedIdentifiers, .updatedIdentifiers, .deletedIdentifiers] {
+            let ids = (note.userInfo?[key.rawValue] as? [PersistentIdentifier]) ??
+                (note.userInfo?[key] as? [PersistentIdentifier]) ?? []
+            for id in ids where id.entityName == "PersistedMessage" {
+                guard key != .deletedIdentifiers else { invalidate(); return }
+                changed.insert(id)
+                // Coalesce imports and large mark-read operations into one rebuild.
+                if changed.count > 512 { invalidate(); return }
+            }
+        }
+        // A saved insert may already have left the context’s weak registry.
+        // Resolve all IDs before mutating the previous preview map.
+        var updates: [(PersistentIdentifier, PersistedMessage, Bool)] = []
+        for id in changed {
+            guard let row = context.model(for: id) as? PersistedMessage else { invalidate(); return }
+            let visible = row.deviceProfileID == profile && !row.isDeletedLocally && !row.isKeywordFiltered
+            if let old = previews[id], !visible || old.thread != row.threadID || old.date != row.receivedAt {
+                invalidate()
+                return
+            }
+            updates.append((id, row, visible))
+        }
+        for (id, row, visible) in updates {
+            if let old = unread.removeValue(forKey: id) {
+                stats[old.thread]?.unreadCount -= 1
+                if old.mention { stats[old.thread]?.unreadMentions -= 1 }
+            }
+            if visible { include(row) }
+        }
+    }
+
+    func matches(_ term: String, profileID: String, in context: ModelContext) async throws -> Set<String> {
+        guard !term.isEmpty else { return [] }
+        let current = profile == profileID && self.context === context
+        // Unsaved rows are only available in their owning context.
+        if Self.hasPendingMessages(context) {
+            return try Self.find(term, profileID: profileID, in: context, targets: nil)
+        }
+        if current, let search, search.term == term { return search.threads }
+        let container = context.container
+        let ticket = revision
+        let targets = current ? Set(stats.keys) : nil
+        // SwiftData can return many accent-insensitive candidates. Only
+        // pass thread keys back across the isolation boundary.
+        let worker = Task.detached(priority: .userInitiated) {
+            try Self.find(term, profileID: profileID, in: ModelContext(container), targets: targets)
+        }
+        let threads = try await withTaskCancellationHandler {
+            try await worker.value
+        } onCancel: {
+            worker.cancel()
+        }
+        try Task.checkCancellation()
+        guard ticket == revision else { throw CancellationError() }
+        if current, profile == profileID, self.context === context { search = (term, threads) }
+        return threads
+    }
+
+    private nonisolated static func find(_ term: String, profileID: String, in context: ModelContext,
+                                         targets: Set<String>?) throws -> Set<String> {
+        try Task.checkCancellation()
+        let query = FetchDescriptor<PersistedMessage>(predicate: #Predicate {
+            $0.deviceProfileID == profileID && !$0.isDeletedLocally && !$0.isKeywordFiltered &&
+            $0.text.localizedStandardContains(term)
+        })
+        // Keep the chat list's original case-insensitive matching semantics.
+        var threads = Set<String>()
+        var remaining = targets ?? []
+        try visit(query, in: context) { row in
+            let key = row.threadID
+            if !threads.contains(key), row.text.localizedCaseInsensitiveContains(term) {
+                threads.insert(key)
+                remaining.remove(key)
+            }
+            return targets != nil && remaining.isEmpty
+        }
+        return threads
+    }
+}
+
 
 struct ChatsListView: View {
     let connection: DeviceConnection
@@ -81,7 +353,7 @@ struct ChatsListView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let actionToast = ActionToastCenter.shared
 
-    @Query private var messages: [PersistedMessage]
+    @State private var messageIndex = ConversationIndex()
     @Query private var channels: [PersistedChannel]
     @Query private var contacts: [PersistedContact]
     @Query private var conversationFlags: [ConversationFlag]
@@ -105,29 +377,32 @@ struct ChatsListView: View {
         self.connection = connection
         self.services = services
         let profileID = connection.profileID
-        _messages = Query(
-            filter: #Predicate<PersistedMessage> { $0.deviceProfileID == profileID && $0.isDeletedLocally == false },
-            sort: \.receivedAt, order: .reverse
-        )
         _channels = Query(filter: #Predicate<PersistedChannel> { $0.deviceProfileID == profileID }, sort: \.index)
         _contacts = Query(filter: #Predicate<PersistedContact> { $0.deviceProfileID == profileID })
         _conversationFlags = Query(filter: #Predicate<ConversationFlag> { $0.deviceProfileID == profileID })
     }
 
-    /// Cached because building it walks every message in the profile; as a
-    /// computed property it re-ran on every body pass (sync progress, status
-    /// changes, scrolling-triggered invalidations). Refreshed on appear, on
-    /// search edits, and — debounced — when the store or its query results
-    /// change.
     @State private var summaries: [ConversationSummary] = []
     @State private var hasLoadedSummaries = false
+    @State private var storeRefresh = UnreadRefresh()
     @State private var summaryRefreshTask: Task<Void, Never>?
 
-    private func refreshSummaries() {
+    private func refreshSummaries(debounced: Bool = false) {
+        storeRefresh.cancel()
         summaryRefreshTask?.cancel()
-        summaries = makeSummaries()
-        hasLoadedSummaries = true
-        openPendingThread()
+        summaryRefreshTask = Task { @MainActor in
+            do {
+                if debounced { try await Task.sleep(for: .milliseconds(200)) }
+                try Task.checkCancellation()
+                let updated = try await makeSummaries()
+                try Task.checkCancellation()
+                summaries = updated
+                hasLoadedSummaries = true
+                openPendingThread()
+            } catch {
+                if !Task.isCancelled && !(error is CancellationError) { actionToast.show(error.localizedDescription) }
+            }
+        }
     }
 
     /// Opens a chat another screen asked for (e.g. a Dashboard card) before
@@ -139,37 +414,13 @@ struct ChatsListView: View {
         activeSummary = summary
     }
 
-    private func scheduleSummaryRefresh() {
-        summaryRefreshTask?.cancel()
-        summaryRefreshTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(200))
-            guard !Task.isCancelled else { return }
-            summaries = makeSummaries()
-            hasLoadedSummaries = true
-            openPendingThread()
-        }
-    }
-
-    private func makeSummaries() -> [ConversationSummary] {
+    private func makeSummaries() async throws -> [ConversationSummary] {
         let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var statsByThread: [String: ConversationStats] = [:]
-        for message in messages {
-            // Keyword-filtered messages are hidden in the chat, so they
-            // don't become the preview either (they're already read).
-            if message.isKeywordFiltered { continue }
-            let threadID = message.threadID
-            var stats = statsByThread[threadID] ?? ConversationStats()
-            // The query is newest-first, so the first message is the preview.
-            if stats.lastMessage == nil { stats.lastMessage = message }
-            if !message.isRead && !message.isOutgoing {
-                stats.unreadCount += 1
-                if message.isMention { stats.hasUnreadMention = true }
-            }
-            if !trimmedSearch.isEmpty, message.text.localizedCaseInsensitiveContains(trimmedSearch) {
-                stats.matchesSearch = true
-            }
-            statsByThread[threadID] = stats
-        }
+        let profileID = connection.profileID
+        try await messageIndex.load(profileID: profileID, channels: Set(channels.map(\.index)), in: modelContext)
+        let statsByThread = messageIndex.stats
+        let matches = try await messageIndex.matches(trimmedSearch, profileID: profileID, in: modelContext)
+        try Task.checkCancellation()
         // Not uniqueKeys: one duplicate row would crash the whole chat list
         // (see ContactSyncService's dedupe comment for how duplicates arise).
         let contactsByPublicKey = Dictionary(contacts.map { ($0.publicKeyHex, $0) }, uniquingKeysWith: { a, b in
@@ -235,7 +486,7 @@ struct ChatsListView: View {
         }
         let searched = trimmedSearch.isEmpty ? result : result.filter { summary in
             summary.title.localizedCaseInsensitiveContains(trimmedSearch)
-                || (statsByThread[summary.threadID]?.matchesSearch ?? false)
+                || matches.contains(summary.threadID)
         }
         // Archived conversations are hidden from the main list entirely;
         // "Show Archived" swaps the list to show ONLY archived ones so they
@@ -255,6 +506,36 @@ struct ChatsListView: View {
     }
 
     var body: some View {
+        // Keep observing while a chat is pushed onto the phone navigation stack.
+        layout
+            .onAppear {
+                // Saves may have occurred while this list was off screen.
+                messageIndex.invalidate()
+                refreshSummaries()
+            }
+            .onDisappear {
+                storeRefresh.cancel()
+                summaryRefreshTask?.cancel()
+            }
+            .onChange(of: connection.profileID) { _, _ in
+                summaries = []
+                refreshSummaries()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .swiftMeshReadThroughEnd)) { note in
+                guard note.object as? String == connection.profileID else { return }
+                refreshSummaries()
+            }
+            // Only saves that can change a row: every save used to re-run
+            // the whole aggregation, including heatmap and telemetry ones.
+            .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { note in
+                messageIndex.receive(note)
+                if note.touchesSavedEntities(["PersistedMessage", "ConversationFlag", "PersistedChannel", "PersistedContact", "MutedPeer"]) {
+                    storeRefresh.schedule(after: .milliseconds(200)) { refreshSummaries() }
+                }
+            }
+    }
+
+    @ViewBuilder private var layout: some View {
         #if os(macOS)
         HSplitView {
             listContent
@@ -415,19 +696,12 @@ struct ChatsListView: View {
 
     private var listWithRefreshTriggers: some View {
             listStack
-            .onAppear { refreshSummaries() }
-            .onChange(of: searchText) { _, _ in refreshSummaries() }
-            .onChange(of: messages.count) { _, _ in scheduleSummaryRefresh() }
-            .onChange(of: channels.count) { _, _ in scheduleSummaryRefresh() }
-            .onChange(of: contacts.count) { _, _ in scheduleSummaryRefresh() }
-            .onChange(of: conversationFlags.count) { _, _ in scheduleSummaryRefresh() }
-            // Only saves that can change a row: every save used to re-run
-            // the whole aggregation, including heatmap and telemetry ones.
-            .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { note in
-                if note.touchesSavedEntities(["PersistedMessage", "ConversationFlag", "PersistedChannel", "PersistedContact", "MutedPeer"]) {
-                    scheduleSummaryRefresh()
-                }
+            .onChange(of: searchText) { _, value in
+                if value.isEmpty { refreshSummaries() } else { refreshSummaries(debounced: true) }
             }
+            .onChange(of: channels.count) { _, _ in refreshSummaries(debounced: true) }
+            .onChange(of: contacts.count) { _, _ in refreshSummaries(debounced: true) }
+            .onChange(of: conversationFlags.count) { _, _ in refreshSummaries(debounced: true) }
             .onReceive(NotificationCenter.default.publisher(for: .swiftMeshNewChat)) { _ in showingNewChat = true }
             .onReceive(NotificationCenter.default.publisher(for: .swiftMeshFocusSearch)) { _ in searchFieldFocused = true }
             .onReceive(NotificationCenter.default.publisher(for: .swiftMeshNavigateToThread)) { notification in
@@ -439,9 +713,6 @@ struct ChatsListView: View {
     }
 
     private var listStack: some View {
-            // Evaluate the O(messages) aggregation once per render. As a
-            // computed property it was re-run by each consumer below (list
-            // rows, empty overlay, toolbar enablement) on every body pass.
             let selectedSummary = selectedThreadID.flatMap { threadID in
                 summaries.first { $0.threadID == threadID }
             }
@@ -453,8 +724,7 @@ struct ChatsListView: View {
                 // current iOS renders .searchable in the bottom toolbar on
                 // iPhone and the macOS split pane gives it no toolbar
                 // context, so the system placement read as "no search".
-                // Searches names AND message text (the summaries
-                // aggregation already computes matchesSearch per thread).
+                // Searches both titles and message history.
                 chatsSearchField
                 inboxFilterChips
                 Divider()
@@ -529,6 +799,7 @@ struct ChatsListView: View {
                 await services.channels.refresh(session: session, deviceProfileID: connection.profileID)
             }
             .navigationTitle(showingArchived ? "Archived" : "Chats")
+            .connectionMenuToolbar()
             #if os(iOS)
             // Large-title mode reserves its own title block below the nav
             // bar row — fine when the nav bar sits right under the status
@@ -626,6 +897,11 @@ struct ChatsListView: View {
         // empty list before the first sync can't wipe everything.
         let doneKey = "didCleanupOrphanChannelMessages.\(connection.profileID)"
         guard !UserDefaults.standard.bool(forKey: doneKey), !channels.isEmpty else { return }
+        let profileID = connection.profileID
+        let query = FetchDescriptor<PersistedMessage>(predicate: #Predicate {
+            $0.deviceProfileID == profileID && !$0.isDeletedLocally && $0.channelIndex != nil
+        })
+        guard let messages = try? modelContext.fetch(query) else { return }
         UserDefaults.standard.set(true, forKey: doneKey)
         let activeIndices = Set(channels.map(\.index))
         var changed = false
@@ -639,6 +915,20 @@ struct ChatsListView: View {
 
     private func deletePendingChat() {
         guard let summary = summaryPendingDeletion else { return }
+        let thread: ChatThread
+        switch summary.target {
+        case let .direct(contact, hex): thread = .direct(contact: contact, peerHex: hex)
+        case let .room(room, hex): thread = .room(contact: room, roomHex: hex)
+        case let .channel(channel): thread = .channel(channel)
+        }
+        let history = TranscriptHistory(profileID: connection.profileID, thread: thread)
+        let messages: [PersistedMessage]
+        do {
+            messages = try modelContext.fetch(history.transcript(.all))
+        } catch {
+            actionToast.show(error.localizedDescription)
+            return
+        }
         for message in messages where message.threadID == summary.threadID {
             message.isDeletedLocally = true
         }

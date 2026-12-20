@@ -51,3 +51,37 @@ struct RadioSettingsValidatorTests {
         #expect(error.problems.count == 5)
     }
 }
+
+extension RadioSettingsValidatorTests {
+    @Test func presetsRoundTripAndAirtime() throws {
+        let expected = ["us": 113.152, "eu": 279.552]
+        #expect(Set(RadioRegionPreset.all.map(\.id)) == Set(expected.keys))
+        #expect(RadioRegionPreset.all.count == expected.count)
+        for preset in RadioRegionPreset.all {
+            let f = String(preset.frequencyMHz), bw = String(preset.bandwidthKHz)
+            let sf = String(preset.spreadingFactor), cr = String(preset.codingRate)
+            #expect(RadioRegionPreset.matching(frequency: f, bandwidth: bw, sf: sf, rate: cr) == preset)
+            for power in [-9, 14, 22] {
+                let radio = try validate(f, bw, sf, cr, String(power)).get()
+                #expect(radio.txPowerDBm == power)
+                let estimate = try #require(LoRaAirtime(bytes: 20, bandwidthKHz: radio.bandwidthKHz,
+                                                       sf: radio.spreadingFactor, codingRate: radio.codingRate))
+                let reference = try #require(expected[preset.id])
+                #expect(abs(estimate.milliseconds - reference) < 0.000001)
+            }
+        }
+    }
+
+    @Test func editedDraftLosesPresetLabel() {
+        func match(_ f: String = "910.525", _ bw: String = "62.5", _ sf: String = "7", _ cr: String = "5") -> String? {
+            RadioRegionPreset.matching(frequency: f, bandwidth: bw, sf: sf, rate: cr)?.id
+        }
+        #expect(match(" 910.5250 ", "62.50") == "us")
+        #expect(match("910.526") == nil)
+        #expect(match("910.525", "125") == nil)
+        #expect(match("910.525", "62.5", "8") == nil)
+        #expect(match("910.525", "62.5", "7", "6") == nil)
+        #expect(match("") == nil)
+        #expect(match("nan") == nil)
+    }
+}

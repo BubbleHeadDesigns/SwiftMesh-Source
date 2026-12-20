@@ -59,3 +59,26 @@ struct WatchConnectivityServiceTests {
     }
 }
 #endif
+
+#if os(iOS)
+extension WatchConnectivityServiceTests {
+    @MainActor @Test("Watch ticks stop when unavailable and restart once on installation")
+    func pushLifecycle() throws {
+        let service = WatchConnectivityService()
+        defer { service.updatePushLoop(available: false) }
+        service.updatePushLoop(available: false)
+        #expect(service.pushTask == nil)
+        service.updatePushLoop(available: true)
+        let first = try #require(service.pushTask)
+        service.updatePushLoop(available: true)
+        #expect(service.pushTask == first)
+        service.updatePushLoop(available: false)
+        #expect(first.isCancelled)
+        #expect(service.pushTask == nil)
+        service.updatePushLoop(available: true)
+        let second = try #require(service.pushTask)
+        #expect(!second.isCancelled)
+        #expect(second != first)
+    }
+}
+#endif

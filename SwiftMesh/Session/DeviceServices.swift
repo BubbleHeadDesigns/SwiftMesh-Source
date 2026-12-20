@@ -37,8 +37,8 @@ final class DeviceServices {
         diagnostics.onStatusReply = { [telemetryHistory] status, profileID in
             telemetryHistory.record(status, deviceProfileID: profileID)
         }
-        repeaterAdmin.roomSyncSince = { [messaging] key in
-            messaging.roomSyncSince(forRoomPublicKey: key)
+        repeaterAdmin.roomSyncSince = { [weak messaging] key in
+            messaging?.roomSyncSince(forRoomPublicKey: key) ?? 0
         }
         messaging.shouldSuppressAdminResponse = { [repeaterAdmin, remoteCLI] senderPrefix, textType in
             repeaterAdmin.handlesAdminResponse(from: senderPrefix)
@@ -79,11 +79,22 @@ final class DeviceServices {
     /// object. The connection itself is stable across reconnects, so this
     /// only needs to run once, at construction, not on every new session.
     func attachConnection(_ connection: DeviceConnection) {
+        contacts.onInitialSyncProgress = { [weak connection] session, loaded, total in
+            connection?.updateContactSync(for: session, loaded: loaded, total: total)
+        }
+        messaging.onMessageSaveFailureChanged = { [weak connection] failed in
+            connection?.hasUnsavedIncomingMessages = failed
+        }
+        messaging.onInitialSyncProgress = { [weak connection] session, loaded in
+            connection?.updateMessageSync(for: session, loaded: loaded)
+        }
+        connection.onSessionStopped = { [weak self] in self?.detachSession() }
         localNodeCLI.attach(connection: connection)
         wardrive.attach(connection: connection)
     }
 
-    func detach() {
+    // Keep connection-level bindings for a later manual reconnect.
+    private func detachSession() {
         messaging.detach()
         contacts.detach()
         channels.detach()
@@ -91,6 +102,12 @@ final class DeviceServices {
         repeaterAdmin.detach()
         remoteCLI.detach()
         pendingContacts.detach()
+        nodeConfig.detach()
+        if wardrive.isRunning { wardrive.stop() }
+    }
+
+    func detach() {
+        detachSession()
         localNodeCLI.detach()
     }
 }

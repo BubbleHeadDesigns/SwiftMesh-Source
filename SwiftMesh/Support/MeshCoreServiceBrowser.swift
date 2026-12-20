@@ -42,7 +42,13 @@ final class MeshCoreServiceBrowser {
     private(set) var isBrowsing = false
     private(set) var failure: String?
     private var browser: NWBrowser?
-    private var resolvers: [String: ServiceResolver] = [:]
+    private var resolvers: [String: any CompanionResolving] = [:]
+    private let makeResolver: () -> any CompanionResolving
+    private var retryTask: Task<Void, Never>?
+
+    init(makeResolver: @escaping () -> any CompanionResolving = { ServiceResolver() }) {
+        self.makeResolver = makeResolver
+    }
 
     func start() {
         guard browser == nil else { return }
@@ -62,7 +68,7 @@ final class MeshCoreServiceBrowser {
                 }
             }
         }
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             let found: [(String, [String: String])] = results.compactMap { result in
                 guard case let .service(name, _, _, _) = result.endpoint else { return nil }
                 var txt: [String: String] = [:]
@@ -71,13 +77,19 @@ final class MeshCoreServiceBrowser {
                 }
                 return (name, txt)
             }
-            Task { @MainActor in self?.update(found) }
+            Task { @MainActor [weak browser] in
+                guard let self, let browser, self.browser === browser else { return }
+                self.update(found)
+            }
         }
         browser.start(queue: .main)
         self.browser = browser
     }
 
     func stop() {
+        retryTask?.cancel()
+        retryTask = nil
+        companions.removeAll()
         browser?.cancel()
         browser = nil
         isBrowsing = false
@@ -85,56 +97,97 @@ final class MeshCoreServiceBrowser {
         resolvers.removeAll()
     }
 
-    private func update(_ found: [(String, [String: String])]) {
+    func update(_ found: [(String, [String: String])]) {
+        let byName = Dictionary(found, uniquingKeysWith: { first, _ in first })
+        for name in Array(resolvers.keys) where byName[name] == nil {
+            resolvers.removeValue(forKey: name)?.cancel()
+        }
         let previous = Dictionary(uniqueKeysWithValues: companions.map { ($0.serviceName, $0) })
-        companions = found.map { name, txt in
+        companions = byName.map { name, txt in
             var companion = DiscoveredCompanion(serviceName: name, txt: txt)
             companion.host = previous[name]?.host
             companion.port = previous[name]?.port
             return companion
         }
         .sorted { $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending }
+        resolveMissingCompanions()
+    }
+
+    private func resolveMissingCompanions() {
         for companion in companions where companion.host == nil && resolvers[companion.serviceName] == nil {
             let name = companion.serviceName
-            resolvers[name] = ServiceResolver(name: name, type: Self.serviceType) { [weak self] host, port in
-                guard let self, let index = self.companions.firstIndex(where: { $0.serviceName == name }) else { return }
+            let resolver = makeResolver()
+            resolvers[name] = resolver
+            resolver.start(name: name, type: Self.serviceType) { [weak self, weak resolver] endpoint in
+                guard let self, let resolver, self.resolvers[name] === resolver else { return }
+                self.resolvers[name] = nil
+                guard let (host, port) = endpoint else {
+                    self.scheduleRetry()
+                    return
+                }
+                guard let index = self.companions.firstIndex(where: { $0.serviceName == name }) else { return }
                 self.companions[index].host = host
                 self.companions[index].port = port
-                self.resolvers[name] = nil
             }
+        }
+    }
+
+    private func scheduleRetry() {
+        guard retryTask == nil else { return }
+        retryTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            self?.retryTask = nil
+            self?.resolveMissingCompanions()
         }
     }
 }
 
+@MainActor
+protocol CompanionResolving: AnyObject {
+    func start(name: String, type: String, completion: @escaping ((String, UInt16)?) -> Void)
+    func cancel()
+}
+
 /// One DNSServiceResolve call, delivering on the main queue.
 @MainActor
-private final class ServiceResolver {
+private final class ServiceResolver: CompanionResolving {
     private var ref: DNSServiceRef?
-    private let onResolve: @MainActor (String, UInt16) -> Void
+    private var completion: (((String, UInt16)?) -> Void)?
 
-    init(name: String, type: String, onResolve: @escaping @MainActor (String, UInt16) -> Void) {
-        self.onResolve = onResolve
+    func start(name: String, type: String, completion: @escaping ((String, UInt16)?) -> Void) {
+        self.completion = completion
         let context = Unmanaged.passUnretained(self).toOpaque()
         let callback: DNSServiceResolveReply = { _, _, _, errorCode, _, hostTarget, port, _, _, context in
-            guard errorCode == kDNSServiceErr_NoError, let hostTarget, let context else { return }
-            // Host names come back fully qualified ("name.local.").
-            var host = String(cString: hostTarget)
-            if host.hasSuffix(".") { host.removeLast() }
-            let hostPort = UInt16(bigEndian: port)
+            guard let context else { return }
             let resolver = Unmanaged<ServiceResolver>.fromOpaque(context).takeUnretainedValue()
-            MainActor.assumeIsolated {
-                resolver.onResolve(host, hostPort)
-                resolver.cancel()
+            let endpoint: (String, UInt16)?
+            if errorCode == kDNSServiceErr_NoError, let hostTarget {
+                var host = String(cString: hostTarget)
+                if host.hasSuffix(".") { host.removeLast() }
+                endpoint = (host, UInt16(bigEndian: port))
+            } else {
+                endpoint = nil
             }
+            MainActor.assumeIsolated { resolver.finish(endpoint) }
         }
         var newRef: DNSServiceRef?
         guard DNSServiceResolve(&newRef, 0, 0, name, type, "local.", callback, context) == kDNSServiceErr_NoError,
-              let newRef else { return }
-        DNSServiceSetDispatchQueue(newRef, .main)
+              let newRef else {
+            finish(nil)
+            return
+        }
         ref = newRef
+        if DNSServiceSetDispatchQueue(newRef, .main) != kDNSServiceErr_NoError { finish(nil) }
+    }
+
+    private func finish(_ endpoint: (String, UInt16)?) {
+        let callback = completion
+        cancel()
+        callback?(endpoint)
     }
 
     func cancel() {
+        completion = nil
         if let ref { DNSServiceRefDeallocate(ref) }
         ref = nil
     }

@@ -31,6 +31,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.social-networking</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
 	<string>SwiftMesh uses Bluetooth to connect to your MeshCore node.</string>
 	<key>NSBonjourServices</key>
@@ -45,6 +47,8 @@
 	<string>SwiftMesh connects to devices on your local network only when you turn them on: Wi-Fi MeshCore nodes, an MQTT broker, or ATAK/TAK Server for the TAK Gateway.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string>SwiftMesh uses your location to share it with the mesh, to analyze line-of-sight to other nodes, and to map coverage while wardriving, only when you turn one of these on.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>SwiftMesh records a voice clip only when you tap Record in a direct chat.</string>
 	<key>NSSupportsLiveActivities</key>
 	<true/>
 	<key>UIApplicationSceneManifest</key>
@@ -76,6 +80,26 @@
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>SwiftMesh Backup</string>
+			<key>UTTypeIdentifier</key>
+			<string>dev.swiftmesh.backup</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>swiftmeshbackup</string>
+				</array>
+			</dict>
+		</dict>
 	</array>
 </dict>
 </plist>

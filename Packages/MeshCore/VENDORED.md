@@ -96,3 +96,7 @@ when refreshing this vendored copy.
   subscribes for ACKs before each send and accepts the ACK of any attempt.
 - `Protocol/Parsers+Auth.swift` — a login-success frame shorter than 7
   bytes is a parse failure, not a success with an empty key prefix.
+
+- Batch 87 adds a zero-hop raw session command with length and radio
+  identity checks. It reuses the existing packet builder and OK/error
+  handling. No flood fallback or automatic retransmission.

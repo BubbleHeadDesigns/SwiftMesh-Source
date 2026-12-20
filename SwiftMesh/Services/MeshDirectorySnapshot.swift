@@ -50,26 +50,35 @@ public enum MeshDirectoryStore {
     private static let contactsFileName = "mesh-directory-contacts.json"
     private static let channelsFileName = "mesh-directory-channels.json"
 
-    private static var containerURL: URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: WidgetSnapshotStore.appGroupID)
-    }
+    /// App Group container, or the Mac's Application Support fallback (see
+    /// WidgetSnapshotStore.sharedContainerURL).
+    private static var containerURL: URL? { WidgetSnapshotStore.sharedContainerURL }
+
+    /// In-process copies, so Shortcuts can list contacts and channels on the
+    /// Mac, which has no App Group container to write the files to.
+    private static let liveContacts = LockedValue<[MeshContactDirectoryEntry]>()
+    private static let liveChannels = LockedValue<[MeshChannelDirectoryEntry]>()
 
     public static func saveContacts(_ entries: [MeshContactDirectoryEntry]) {
+        liveContacts.value = entries
         guard let dir = containerURL, let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: dir.appendingPathComponent(contactsFileName), options: .atomic)
     }
 
     public static func loadContacts() -> [MeshContactDirectoryEntry] {
+        if let live = liveContacts.value { return live }
         guard let dir = containerURL, let data = try? Data(contentsOf: dir.appendingPathComponent(contactsFileName)) else { return [] }
         return (try? JSONDecoder().decode([MeshContactDirectoryEntry].self, from: data)) ?? []
     }
 
     public static func saveChannels(_ entries: [MeshChannelDirectoryEntry]) {
+        liveChannels.value = entries
         guard let dir = containerURL, let data = try? JSONEncoder().encode(entries) else { return }
         try? data.write(to: dir.appendingPathComponent(channelsFileName), options: .atomic)
     }
 
     public static func loadChannels() -> [MeshChannelDirectoryEntry] {
+        if let live = liveChannels.value { return live }
         guard let dir = containerURL, let data = try? Data(contentsOf: dir.appendingPathComponent(channelsFileName)) else { return [] }
         return (try? JSONDecoder().decode([MeshChannelDirectoryEntry].self, from: data)) ?? []
     }

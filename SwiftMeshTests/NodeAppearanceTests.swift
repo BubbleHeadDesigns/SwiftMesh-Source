@@ -22,7 +22,7 @@ struct NodeAppearanceTests {
         }
     }
 
-    @Test func avatarThumbnailIsSmallJPEG() throws {
+    @MainActor @Test func avatarThumbnailIsSmallJPEG() throws {
         // A 1000×600 solid image encoded as PNG, then thumbnailed.
         let width = 1000, height = 600
         let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,

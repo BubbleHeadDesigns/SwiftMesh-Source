@@ -71,6 +71,7 @@ actor TAKUDPSender {
 actor TAKServerConnection {
     enum ConnectionError: Error { case sendFailed(String) }
 
+    private var pending: NWConnection?
     private var connection: NWConnection?
     private var host: String?
     private var port: UInt16?
@@ -91,6 +92,8 @@ actor TAKServerConnection {
             // One retry against a fresh connection — the common failure mode
             // here is a TAK Server that quietly closed an idle TCP
             // connection between two infrequent PLI ticks.
+            // A disconnect during the write must not start another connection.
+            guard self.connection === connection else { throw error }
             connection.cancel()
             self.connection = nil
             try await connect(host: host, port: port, useTLS: useTLS)
@@ -100,6 +103,8 @@ actor TAKServerConnection {
     }
 
     func disconnect() {
+        pending?.cancel()
+        pending = nil
         connection?.cancel()
         connection = nil
     }
@@ -112,6 +117,9 @@ actor TAKServerConnection {
             port: NWEndpoint.Port(rawValue: port) ?? 8087,
             using: useTLS ? .tls : .tcp
         )
+        pending?.cancel()
+        pending = newConnection
+        defer { if pending === newConnection { pending = nil } }
         // Without a deadline, a blackholed host held each connect for the
         // system TCP timeout (~75 s), and every queued send waited behind it.
         // Cancelling the connection is what ends the wait: it drives the
@@ -148,11 +156,11 @@ actor TAKServerConnection {
             newConnection.cancel()
             throw error
         }
-        // This actor is reentrant across the await above, so another send
-        // may have connected in the meantime. Never overwrite a live
-        // connection without closing it, or it leaks for the process's
-        // lifetime. (TAKGatewayService also serializes its sends, so this
-        // is a backstop, not the primary guard.)
+        // Disconnect may have raced a queued ready callback.
+        guard pending === newConnection else {
+            newConnection.cancel()
+            throw ConnectionError.sendFailed("cancelled")
+        }
         connection?.cancel()
         connection = newConnection
         self.host = host

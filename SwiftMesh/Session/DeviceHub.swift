@@ -114,6 +114,86 @@ public final class DeviceHub {
         return await activeHub.sendChannelMessage(text: text, channelIndex: channelIndex)
     }
 
+    // MARK: - Shortcuts (MeshShortcutsIntents.swift)
+
+    /// Waits up to `timeout` for the app to have set up (the hub is created
+    /// with the main window, after a cold launch from Shortcuts).
+    static func waitForHub(timeout: Duration) async throws -> Bool {
+        try Task.checkCancellation()
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while activeHub == nil, clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(200))
+        }
+        return activeHub != nil
+    }
+
+    /// Starts connecting the radio a shortcut needs — `profileID`, or the
+    /// last-used one — if nothing is connected or connecting. The app
+    /// reconnects on launch, but not when it's merely sitting in the
+    /// background after Bluetooth dropped.
+    static func reconnectForShortcut(profileID: String?) {
+        guard let hub = activeHub else { return }
+        if hub.connections.contains(where: { $0.state == .connected && (profileID == nil || $0.profileID == profileID) }) { return }
+        let target = hub.connections.first(where: { $0.profileID == profileID })
+            ?? hub.connections.first(where: { $0.id == hub.preferredConnectionID })
+            ?? hub.connections.first
+        guard let target, target.state != .connecting else { return }
+        hub.connect(target)
+    }
+
+    /// Waits up to `timeout` for the app to own a connected radio, matching
+    /// `profileID` when given. Returns false if it never does (app not
+    /// running, radio off or out of range).
+    static func waitForConnection(profileID: String? = nil, timeout: Duration) async throws -> Bool {
+        try Task.checkCancellation()
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        while clock.now < deadline {
+            if let hub = activeHub,
+               hub.connections.contains(where: { $0.state == .connected && (profileID == nil || $0.profileID == profileID) }) {
+                return true
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        return false
+    }
+
+    /// Starts connecting a saved device. False if the app isn't running or
+    /// the device isn't saved here.
+    static func connectSavedDevice(profileID: String) -> Bool {
+        guard let hub = activeHub,
+              let connection = hub.connections.first(where: { $0.profileID == profileID }) else { return false }
+        if connection.state != .connected { hub.connect(connection) }
+        return true
+    }
+
+    static func disconnectSavedDevice(profileID: String) async -> Bool {
+        guard let hub = activeHub,
+              let connection = hub.connections.first(where: { $0.profileID == profileID }) else { return false }
+        await connection.disconnect()
+        return true
+    }
+
+    /// Newest first. Reads the app's own context, so it sees every message
+    /// the running app has stored; nil when the app hasn't set up yet.
+    static func recentMessages(profileID: String, threadID: String, limit: Int, unreadOnly: Bool) -> [PersistedMessage]? {
+        guard let hub = activeHub else { return nil }
+        var descriptor = FetchDescriptor<PersistedMessage>(
+            predicate: #Predicate { $0.deviceProfileID == profileID && !$0.isDeletedLocally && !$0.isKeywordFiltered },
+            sortBy: [SortDescriptor(\.receivedAt, order: .reverse), SortDescriptor(\.id)]
+        )
+        // threadID is computed, so it can't go in the predicate; fetch a
+        // bounded window and filter.
+        descriptor.fetchLimit = max(limit * 20, 200)
+        let fetched = (try? hub.modelContext.fetch(descriptor)) ?? []
+        return Array(
+            fetched.lazy
+                .filter { $0.threadID == threadID && (!unreadOnly || (!$0.isRead && !$0.isOutgoing)) }
+                .prefix(limit)
+        )
+    }
+
     private func sendManualAdvertisement(flood: Bool) async -> Bool {
         guard let connection = connections.first(where: { $0.state == .connected }),
               let services = services(for: connection) else { return false }
@@ -172,14 +252,26 @@ public final class DeviceHub {
         }
         let descriptor = FetchDescriptor<DeviceProfile>()
         guard let profiles = try? modelContext.fetch(descriptor) else { return }
-        let autoConnectTarget = profiles
-            .filter(\.autoConnectOnLaunch)
-            .max { $0.lastConnectedAt < $1.lastConnectedAt }
+        let target = Self.launchTarget(in: profiles)
+        // CoreBluetooth can return links before the store is open, including
+        // links for profiles no longer present after a backup replacement.
+        let selectedBLE = target.flatMap { profile in
+            profile.transportRawValue == "ble" ? UUID(uuidString: profile.transportAddress) : nil
+        }
+        bleCentral.finishRestoration(keeping: selectedBLE)
         for profile in profiles {
-            let connection = restore(profile, connectAutomatically: profile.id == autoConnectTarget?.id)
-            if profile.id == autoConnectTarget?.id {
-                preferredConnectionID = connection?.id
-            }
+            guard let connection = restore(profile), profile.id == target?.id else { continue }
+            preferredConnectionID = connection.id
+            connect(connection)
+        }
+    }
+
+    /// A restored store can have equal timestamps. Break ties by stable ID
+    /// so the fetch order cannot decide which radio gets the session.
+    static func launchTarget(in profiles: [DeviceProfile]) -> DeviceProfile? {
+        profiles.filter(\.autoConnectOnLaunch).max {
+            if $0.lastConnectedAt == $1.lastConnectedAt { return $0.id > $1.id }
+            return $0.lastConnectedAt < $1.lastConnectedAt
         }
     }
 
@@ -215,30 +307,23 @@ public final class DeviceHub {
         #endif
     }
 
-    private var statusSurfaceRefreshTask: Task<Void, Never>?
+    private let statusRefresh = UnreadRefresh()
 
-    /// Coalesces `MessagingCenter.onStatusSurfaceNeedsUpdate` calls. That
-    /// callback fires synchronously for EVERY stored message — including
-    /// each one of a reconnect's catch-up drain — and the refresh behind it
-    /// rewrites the full contacts/channels directory JSON into the App
-    /// Group, re-snapshots every widget, and calls `reloadAllTimelines()`.
-    /// Doing that hundreds of times in a few seconds on the main actor was
-    /// both a scroll-stutter source and a fast way through WidgetKit's
-    /// daily reload budget. A short trailing debounce keeps the surfaces
-    /// current to within half a second while collapsing a burst into one.
-    /// Any save may change the unread total: marking a chat read, or
-    /// muting a channel, whose unread messages then stop counting (see
-    /// UnreadCounter). Debounced like the per-message path.
+    /// A continuous drain should still advance the badge. The widget
+    /// file and directory keep their separate one-minute write budget.
+    func readThroughEnd(profileID: String) {
+        guard connections.contains(where: { $0.profileID == profileID }) else { return }
+        statusRefresh.cancel()
+        refreshStatusSurfaces(modelContext: modelContext)
+    }
+
     func storeDidChange(modelContext: ModelContext) {
         scheduleStatusSurfaceRefresh(modelContext: modelContext)
     }
 
     private func scheduleStatusSurfaceRefresh(modelContext: ModelContext) {
-        statusSurfaceRefreshTask?.cancel()
-        statusSurfaceRefreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled, let self else { return }
-            self.refreshStatusSurfaces(modelContext: modelContext)
+        statusRefresh.schedule(after: .milliseconds(500)) { [weak self] in
+            self?.refreshStatusSurfaces(modelContext: modelContext)
         }
     }
 
@@ -254,7 +339,7 @@ public final class DeviceHub {
     /// alerted (UnreadCounter), so a muted channel's traffic doesn't raise
     /// the badge and a Mentions Only channel raises it only for mentions.
     private func updateBadgeCount(total: Int) {
-        UNUserNotificationCenter.current().setBadgeCount(total) { _ in }
+        NotificationManager.shared.setBadgeCount(total)
     }
 
     #if os(iOS)
@@ -379,12 +464,7 @@ public final class DeviceHub {
             let profileID = connection.profileID
             let unreadCount = UnreadCounter.alertingUnreadCount(profileID: profileID, modelContext: modelContext)
 
-            var lastDescriptor = FetchDescriptor<PersistedMessage>(
-                predicate: #Predicate { $0.deviceProfileID == profileID && $0.isDeletedLocally == false },
-                sortBy: [SortDescriptor(\.receivedAt, order: .reverse)]
-            )
-            lastDescriptor.fetchLimit = 1
-            let lastMessage = (try? modelContext.fetch(lastDescriptor))?.first
+            let lastMessage = try? UnreadCounter.latestVisible(profileID: profileID, in: modelContext)
 
             let contactCount = (try? modelContext.fetchCount(
                 FetchDescriptor<PersistedContact>(predicate: #Predicate { $0.deviceProfileID == profileID })
@@ -497,6 +577,12 @@ public final class DeviceHub {
     /// `.disconnected` and both proceed, leaving two radios connected at
     /// once. Confirmed via code review, not yet hardware-reproduced.
     private var activeConnectionID: DeviceConnection.ID?
+    private var removingConnections: Set<DeviceConnection.ID> = []
+
+    func resumeAfterBackground() {
+        guard let activeConnectionID else { return }
+        connections.first { $0.id == activeConnectionID }?.resumeAfterBackground()
+    }
 
     /// Connects `connection`, first disconnecting every other connection
     /// (regardless of its published state — see `activeConnectionID`
@@ -505,6 +591,8 @@ public final class DeviceHub {
     /// ends up the sole one). This is the one path every connect flow below
     /// funnels through — see the one-radio-at-a-time note above.
     public func connect(_ connection: DeviceConnection) {
+        guard !removingConnections.contains(connection.id),
+              connections.contains(where: { $0 === connection }) else { return }
         activeConnectionID = connection.id
         // lastConnectedAt is bumped only once the connection actually
         // reaches .connected (see makeConnection's onConnectionStateChanged)
@@ -600,7 +688,7 @@ public final class DeviceHub {
     /// created connection so `launch()` can record it as `preferredConnectionID`
     /// when it's the auto-connect target.
     @discardableResult
-    private func restore(_ profile: DeviceProfile, connectAutomatically: Bool) -> DeviceConnection? {
+    private func restore(_ profile: DeviceProfile) -> DeviceConnection? {
         switch profile.transportRawValue {
         case "ble":
             guard let deviceID = UUID(uuidString: profile.transportAddress) else { return nil }
@@ -611,7 +699,6 @@ public final class DeviceHub {
                 kind: kind,
                 makeTransport: { BLETransport(deviceID: deviceID, central: bleCentral) }
             )
-            if connectAutomatically { connect(connection) }
             return connection
         case "wifi":
             guard let endpoint = wifiEndpoint(from: profile.transportAddress) else { return nil }
@@ -624,7 +711,6 @@ public final class DeviceHub {
                     return transport
                 }
             )
-            if connectAutomatically { connect(connection) }
             return connection
         #if os(macOS)
         case "serial":
@@ -634,7 +720,6 @@ public final class DeviceHub {
                 kind: .serial(path: path),
                 makeTransport: { SerialTransport(path: path) }
             )
-            if connectAutomatically { connect(connection) }
             return connection
         #endif
         default:
@@ -659,6 +744,9 @@ public final class DeviceHub {
         }
         servicesByConnectionID[connection.id] = services
         services.attachConnection(connection)
+        services.diagnostics.routeConnection = connection
+        services.messaging.routeConnection = connection
+        services.repeaterAdmin.routeConnection = connection
         connection.onNewSession = { [weak self, weak connection] session in
             // Bail if the hub has gone; `self` itself isn't needed.
             guard self != nil, let connection else { return }
@@ -681,18 +769,25 @@ public final class DeviceHub {
         }
         connection.onConnectionStateChanged = { [weak self] conn, state in
             guard let self else { return }
+            RouteHistory.shared.setConnected(state == .connected, profile: conn.profileID)
             if state == .connected {
                 self.saveProfile(for: conn, markConnected: true)
             }
             self.refreshStatusSurfaces(modelContext: self.modelContext, force: true)
         }
-        if case let .bluetooth(deviceID) = kind {
-            let bleCentral = self.bleCentral
-            bleCentral.setLinkHandler(for: deviceID) { [weak connection] in
-                connection?.linkBecameAvailable()
+        let id = connection.id
+        connection.onUserDisconnect = { [weak self] in
+            guard let self else { return }
+            // A user can disconnect while connect(_:) awaits another radio.
+            if self.activeConnectionID == id { self.activeConnectionID = nil }
+            if case let .bluetooth(deviceID) = kind {
+                self.bleCentral.stopKeepingAlive(deviceID)
             }
-            connection.onUserDisconnect = { [weak bleCentral] in
-                bleCentral?.stopKeepingAlive(deviceID)
+        }
+        if case let .bluetooth(deviceID) = kind {
+            bleCentral.setLinkHandler(for: deviceID) { [weak self, weak connection] in
+                guard self?.activeConnectionID == id else { return }
+                connection?.linkBecameAvailable()
             }
         }
         connections.append(connection)
@@ -781,11 +876,25 @@ public final class DeviceHub {
     }
 
     public func remove(_ connection: DeviceConnection) {
+        guard connections.contains(where: { $0 === connection }),
+              removingConnections.insert(connection.id).inserted else { return }
         let profileID = connection.profileID
         Task {
+            defer { removingConnections.remove(connection.id) }
             await connection.disconnect()
+            guard connections.contains(where: { $0 === connection }) else { return }
+            if case let .bluetooth(deviceID) = connection.kind {
+                bleCentral.removeLinkHandler(for: deviceID)
+            }
+            connection.onNewSession = nil
+            connection.onSelfInfoUpdated = nil
+            connection.onConnectionStateChanged = nil
+            connection.onUserDisconnect = nil
+            connection.onSessionStopped = nil
+            RouteHistory.shared.setLocation(false, profile: profileID)
+            RouteHistory.shared.clear(profile: profileID)
             connections.removeAll { $0.id == connection.id }
-            servicesByConnectionID.removeValue(forKey: connection.id)
+            servicesByConnectionID.removeValue(forKey: connection.id)?.detach()
             let descriptor = FetchDescriptor<DeviceProfile>(predicate: #Predicate { $0.id == profileID })
             if let profile = try? modelContext.fetch(descriptor).first {
                 modelContext.delete(profile)
@@ -799,22 +908,7 @@ public final class DeviceHub {
             // anymore. Besides wasted storage, "Remove Device" reads as
             // "forget this device," not "forget it but keep everything it
             // ever told me" — clean up everything else it owns too.
-            let contactsDescriptor = FetchDescriptor<PersistedContact>(
-                predicate: #Predicate { $0.deviceProfileID == profileID }
-            )
-            let channelsDescriptor = FetchDescriptor<PersistedChannel>(
-                predicate: #Predicate { $0.deviceProfileID == profileID }
-            )
             let messagesDescriptor = FetchDescriptor<PersistedMessage>(
-                predicate: #Predicate { $0.deviceProfileID == profileID }
-            )
-            let mutedDescriptor = FetchDescriptor<MutedPeer>(
-                predicate: #Predicate { $0.deviceProfileID == profileID }
-            )
-            let waypointsDescriptor = FetchDescriptor<MapWaypoint>(
-                predicate: #Predicate { $0.deviceProfileID == profileID }
-            )
-            let trackPointsDescriptor = FetchDescriptor<LocationTrackPoint>(
                 predicate: #Predicate { $0.deviceProfileID == profileID }
             )
             // Messages are deleted row by row so their reactions cascade;
@@ -899,37 +993,32 @@ public final class DeviceHub {
             let connection = connections.first(where: { $0.profileID == profileID }),
             let services = services(for: connection)
         else { return false }
-        let descriptor = FetchDescriptor<PersistedMessage>(predicate: #Predicate<PersistedMessage> {
-            $0.deviceProfileID == profileID && !$0.isOutgoing && !$0.isRead
-        })
-        guard let candidates = try? modelContext.fetch(descriptor) else { return false }
-        var changed = false
-        for message in candidates where message.threadID == threadID {
-            message.isRead = true
-            changed = true
-        }
-        guard changed else { return false }
-        try? modelContext.save()
+        guard (try? UnreadCounter.markThreadRead(profileID: profileID, threadID: threadID, in: modelContext)) == true
+        else { return false }
         services.messaging.statusSurfaceDidChange()
+        NotificationCenter.default.post(name: .swiftMeshReadThroughEnd, object: profileID)
         return true
     }
 
     /// Resends an outgoing message on the connected device (the watch's
     /// tap-to-retry on a failed message).
-    func retryMessage(id: UUID) -> Bool {
+    func retryMessage(id: UUID) async -> Bool {
         guard let connection = connections.first(where: { $0.state == .connected }),
               let services = services(for: connection) else { return false }
         let profileID = connection.profileID
         let descriptor = FetchDescriptor<PersistedMessage>(predicate: #Predicate<PersistedMessage> {
             $0.id == id && $0.deviceProfileID == profileID
         })
-        guard let message = try? modelContext.fetch(descriptor).first, message.isOutgoing else { return false }
+        guard let message = try? modelContext.fetch(descriptor).first, message.isOutgoing,
+              message.deliveryStatus == .failed else { return false }
         let context = modelContext
-        services.messaging.retry(message) { hex in
-            try? context.fetch(FetchDescriptor<PersistedContact>(predicate: #Predicate {
+        let result = await services.messaging.retry(message) { hex in
+            guard let contact = try? context.fetch(FetchDescriptor<PersistedContact>(predicate: #Predicate {
                 $0.deviceProfileID == profileID && $0.publicKeyHex == hex
-            })).first
+            })).first else { return nil }
+            if message.kind == .room && !services.repeaterAdmin.canPost(toRoom: contact) { return nil }
+            return contact
         }
-        return true
+        return result.wasQueued
     }
 }

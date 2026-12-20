@@ -29,12 +29,20 @@ enum SpectrumMetrics {
 
     /// Packet counts per minute over the last `minutes`, oldest first.
     static func perMinute(receiveTimes: [Date], now: Date, minutes: Int) -> [MinuteBucket] {
+        guard minutes > 0 else { return [] }
         var counts = Array(repeating: 0, count: minutes)
-        for time in receiveTimes where time <= now {
-            let index = Int(now.timeIntervalSince(time) / 60)
-            if index < minutes { counts[index] += 1 }
+        for time in receiveTimes {
+            let age = now.timeIntervalSince(time)
+            guard age >= 0, age < Double(minutes) * 60 else { continue }
+            counts[Int(age / 60)] += 1
         }
         return (0..<minutes).reversed().map { MinuteBucket(minutesAgo: $0, count: counts[$0]) }
+    }
+
+    /// Three nominal ten-second polling intervals. History remains available.
+    static func isCurrent(sample: Date?, now: Date) -> Bool {
+        guard let sample else { return false }
+        return (0...30).contains(now.timeIntervalSince(sample))
     }
 
     /// How far the last received signal sat above the noise floor, in dB.
@@ -64,10 +72,17 @@ struct SpectrumView: View {
             List {
                 Section {
                     SpectrumSummaryTiles(diagnostics: diagnostics, now: context.date)
+                } footer: {
+                    if let last = diagnostics.radioHistory.last,
+                       diagnostics.radioStats == nil || !SpectrumMetrics.isCurrent(sample: last.timestamp, now: context.date) {
+                        Text("Historical readings only. Last radio sample at \(last.timestamp, style: .time).")
+                    } else {
+                        Text("Signal margin compares the last RSSI with the noise floor. Airtime share is this radio’s TX and RX time since startup.")
+                    }
                 }
                 Section {
                     if diagnostics.radioHistory.isEmpty {
-                        Text("Collecting samples — the first appears within 10 seconds.")
+                        Text("Waiting for a radio sample. Check the companion connection if this persists.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     } else {
@@ -91,6 +106,18 @@ struct SpectrumView: View {
                 Section("Packets per Minute (last 15 min)") {
                     Chart(SpectrumMetrics.perMinute(receiveTimes: diagnostics.rxReceiveTimes, now: context.date, minutes: 15)) { bucket in
                         BarMark(x: .value("Minutes ago", -bucket.minutesAgo), y: .value("Packets", bucket.count))
+                            .accessibilityLabel(bucket.minutesAgo == 0 ? Text("Last minute") : Text("\(bucket.minutesAgo) minutes ago"))
+                            .accessibilityValue(Text("\(bucket.count) packets"))
+                    }
+                    .chartXAxis {
+                        AxisMarks(values: [-14, -10, -5, 0]) { value in
+                            AxisGridLine()
+                            AxisValueLabel(anchor: value.as(Int.self) == 0 ? .topTrailing : .top) {
+                                if let offset = value.as(Int.self) {
+                                    if offset == 0 { Text("Now") } else { Text("\(-offset)") }
+                                }
+                            }
+                        }
                     }
                     .chartXAxisLabel("minutes ago")
                     .frame(height: 140)
@@ -211,7 +238,8 @@ private struct SpectrumSummaryTiles: View {
     let now: Date
 
     var body: some View {
-        let radio = diagnostics.radioStats
+        let current = SpectrumMetrics.isCurrent(sample: diagnostics.radioHistory.last?.timestamp, now: now)
+        let radio = current ? diagnostics.radioStats : nil
         let perMinute = SpectrumMetrics.packetsPerMinute(receiveTimes: diagnostics.rxReceiveTimes, now: now)
         let airtime = radio.flatMap { radio in
             diagnostics.coreStats.flatMap {

@@ -12,6 +12,51 @@
 import SwiftUI
 import SwiftData
 
+/// Use the last row's sort keys so newly arriving messages cannot shift
+/// subsequent pages. A backup may restore many rows with the same timestamp.
+enum MessageHistorySearch {
+    struct Cursor {
+        let receivedAt: Date
+        let id: UUID
+    }
+
+    struct Page {
+        let rows: [PersistedMessage]
+        let next: Cursor?
+    }
+
+    static let pageSize = 100
+
+    @MainActor
+    static func page(profileID: String, query: String, after cursor: Cursor? = nil,
+                     in context: ModelContext) throws -> Page {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return Page(rows: [], next: nil) }
+        let predicate: Predicate<PersistedMessage>
+        if let cursor {
+            let date = cursor.receivedAt
+            let id = cursor.id
+            predicate = #Predicate {
+                $0.deviceProfileID == profileID && !$0.isDeletedLocally && !$0.isKeywordFiltered &&
+                ($0.receivedAt < date || ($0.receivedAt == date && $0.id > id)) &&
+                $0.text.localizedStandardContains(term)
+            }
+        } else {
+            predicate = #Predicate {
+                $0.deviceProfileID == profileID && !$0.isDeletedLocally && !$0.isKeywordFiltered &&
+                $0.text.localizedStandardContains(term)
+            }
+        }
+        var request = FetchDescriptor<PersistedMessage>(predicate: predicate,
+            sortBy: [SortDescriptor(\.receivedAt, order: .reverse), SortDescriptor(\.id)])
+        request.fetchLimit = pageSize + 1
+        let result = try context.fetch(request)
+        let rows = Array(result.prefix(pageSize))
+        let next = result.count > pageSize ? rows.last.map { Cursor(receivedAt: $0.receivedAt, id: $0.id) } : nil
+        return Page(rows: rows, next: next)
+    }
+}
+
 struct GlobalSearchView: View {
     let connection: DeviceConnection
     let services: DeviceServices
@@ -29,9 +74,8 @@ struct GlobalSearchView: View {
     @State private var matches: [PersistedMessage] = []
     @State private var settledQuery = ""
 
-    /// Capped so a very long mesh history can't make every keystroke scan
-    /// and render an unbounded result list.
-    private static let maxResults = 200
+    @State private var nextPage: MessageHistorySearch.Cursor?
+    @State private var searchFailed = false
 
     init(connection: DeviceConnection, services: DeviceServices) {
         self.connection = connection
@@ -41,21 +85,16 @@ struct GlobalSearchView: View {
         _channels = Query(filter: #Predicate<PersistedChannel> { $0.deviceProfileID == profileID })
     }
 
-    private func runSearch(_ query: String) {
-        guard !query.isEmpty else {
-            matches = []
-            settledQuery = ""
-            return
+    private func runSearch(_ query: String, after cursor: MessageHistorySearch.Cursor? = nil) {
+        do {
+            let page = try MessageHistorySearch.page(profileID: connection.profileID, query: query,
+                                                      after: cursor, in: modelContext)
+            if cursor == nil { matches = page.rows } else { matches.append(contentsOf: page.rows) }
+            nextPage = page.next
+            searchFailed = false
+        } catch {
+            searchFailed = true
         }
-        let profileID = connection.profileID
-        var descriptor = FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate {
-                $0.deviceProfileID == profileID && $0.isDeletedLocally == false && $0.text.localizedStandardContains(query)
-            },
-            sortBy: [SortDescriptor(\.receivedAt, order: .reverse)]
-        )
-        descriptor.fetchLimit = Self.maxResults
-        matches = (try? modelContext.fetch(descriptor)) ?? []
         settledQuery = query
     }
 
@@ -65,7 +104,7 @@ struct GlobalSearchView: View {
                 if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     ContentUnavailableView("Search All Messages", systemImage: "magnifyingglass", description: Text("Find a message across every direct message, channel, and room."))
                 } else {
-                    if matches.isEmpty {
+                    if matches.isEmpty && !searchFailed {
                         if settledQuery == searchText.trimmingCharacters(in: .whitespacesAndNewlines) {
                             ContentUnavailableView.search(text: searchText)
                         }
@@ -78,10 +117,12 @@ struct GlobalSearchView: View {
                             }
                             .buttonStyle(.plain)
                         }
-                        if matches.count >= Self.maxResults {
-                            Text("Showing the most recent \(Self.maxResults) matches. Narrow your search to see older ones.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        if searchFailed {
+                            Button("Retry") { runSearch(settledQuery, after: nextPage) }
+                        } else if let nextPage {
+                            Button("More", systemImage: "chevron.down") {
+                                runSearch(settledQuery, after: nextPage)
+                            }
                         }
                     }
                 }
@@ -92,6 +133,11 @@ struct GlobalSearchView: View {
             .searchable(text: $searchText, prompt: "Search all conversations")
             .task(id: searchText) {
                 let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if query == settledQuery { return }
+                matches = []
+                nextPage = nil
+                searchFailed = false
+                settledQuery = ""
                 if !query.isEmpty {
                     try? await Task.sleep(for: .milliseconds(250))
                     guard !Task.isCancelled else { return }

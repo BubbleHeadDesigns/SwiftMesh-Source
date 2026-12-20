@@ -48,8 +48,10 @@ enum LinkPreviewFetcher {
         return URLSession(configuration: configuration, delegate: RedirectGuard(), delegateQueue: nil)
     }()
 
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     static func firstURL(in text: String) -> URL? {
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return nil }
+        guard let detector = linkDetector else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = detector.firstMatch(in: text, range: range), let url = match.url else { return nil }
         return url

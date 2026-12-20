@@ -3,10 +3,11 @@
 //  SwiftMesh
 //
 //  A minimal MQTT 3.1.1 client: CONNECT, PUBLISH (QoS 0), PINGREQ/PINGRESP,
-//  DISCONNECT — enough to publish retained status/telemetry to a broker.
-//  Deliberately publish-only: SwiftMesh never subscribes to inbound MQTT
-//  topics, so this is a one-way telemetry export, not a remote-control
-//  channel. No third-party MQTT library exists as a vendored/SPM dependency
+//  DISCONNECT — enough to publish retained status/telemetry to a broker —
+//  plus QoS 0 SUBSCRIBE for one read-only use: Map Options › Show Mesh-Wide
+//  Traffic (MeshWideTrafficService), which draws packets other observers
+//  heard. Nothing received is ever sent into the mesh or acted on as a
+//  command; incoming messages only reach `incomingMessages`. No third-party MQTT library exists as a vendored/SPM dependency
 //  in this project, and the wire format for this subset is small enough
 //  (fixed header + remaining-length varint + CONNECT/PUBLISH payloads) to
 //  implement directly against the OASIS MQTT 3.1.1 spec rather than pull in
@@ -25,11 +26,35 @@ import Foundation
 import Network
 
 actor MQTTClient {
-    enum ClientError: Error {
+    struct Diagnostics: Sendable { var oversizedPackets = 0; var malformedPackets = 0; var textFramesObserved = 0 }
+    private var diagnosticsState = Diagnostics()
+    func diagnostics() -> Diagnostics { diagnosticsState }
+
+    enum ClientError: LocalizedError {
         case notConnected
+        case malformedLength, oversizedPacket(Int)
         case connectionFailed(String)
         case connackRejected(UInt8)
         case encodingFailed
+
+        var errorDescription: String? {
+            switch self {
+            case .malformedLength: "malformed remaining length"
+            case let .oversizedPacket(size): "broker sent an oversized packet (\(size) bytes)"
+            case .notConnected: String(localized: "Not connected to the broker")
+            case let .connectionFailed(reason): reason
+            case let .connackRejected(code):
+                switch code {
+                case 1: String(localized: "The broker doesn't support this MQTT version")
+                case 2: String(localized: "The broker rejected the client identifier")
+                case 3: String(localized: "The broker is unavailable")
+                case 4: String(localized: "Bad username or password")
+                case 5: String(localized: "Not authorized")
+                default: String(localized: "The broker refused the connection (code \(code))")
+                }
+            case .encodingFailed: String(localized: "Couldn't encode the MQTT message")
+            }
+        }
     }
 
     enum Transport {
@@ -57,8 +82,65 @@ actor MQTTClient {
         }
     }
 
+    /// A message the broker delivered for a subscription.
+    struct Message: Sendable {
+        let topic: String
+        let payload: Data
+    }
+
     private var stream: Stream?
     private var isConnected = false
+    private var nextPacketID: UInt16 = 1
+    private var pendingSubscriptions: [UInt16: CheckedContinuation<Bool, Error>] = [:]
+    private var messageContinuation: AsyncStream<Message>.Continuation?
+
+    /// Messages for this client's subscriptions, in arrival order. Ends
+    /// when the connection does.
+    func incomingMessages() -> AsyncStream<Message> {
+        let (stream, continuation) = AsyncStream<Message>.makeStream(bufferingPolicy: .bufferingNewest(500))
+        messageContinuation?.finish()
+        messageContinuation = continuation
+        return stream
+    }
+
+    /// Subscribes at QoS 0. True if the broker granted it, false if it
+    /// refused (SUBACK 0x80) — a broker may only let a client read what
+    /// its account is allowed to.
+    func subscribe(topic: String) async throws -> Bool {
+        guard isConnected, let stream else { throw ClientError.notConnected }
+        let packetID = nextPacketID
+        nextPacketID = nextPacketID == .max ? 1 : nextPacketID + 1
+        let packet = try Self.makeSubscribePacket(packetID: packetID, topic: topic)
+        return try await withCheckedThrowingContinuation { continuation in
+            pendingSubscriptions[packetID] = continuation
+            Task {
+                do {
+                    try await Self.send(packet, over: stream)
+                } catch {
+                    self.failSubscription(packetID, error)
+                }
+            }
+        }
+    }
+
+    private func failSubscription(_ packetID: UInt16, _ error: Error) {
+        pendingSubscriptions.removeValue(forKey: packetID)?.resume(throwing: error)
+    }
+
+    /// Routes one packet from the broker: SUBACKs to their waiting
+    /// `subscribe`, PUBLISHes to `incomingMessages`, anything else ignored.
+    private func handleIncoming(_ packet: Data) {
+        guard let first = packet.first else { return }
+        switch first & 0xF0 {
+        case 0x90:
+            guard let ack = Self.parseSubAck(packet) else { return }
+            pendingSubscriptions.removeValue(forKey: ack.packetID)?.resume(returning: ack.granted)
+        case 0x30:
+            if let message = Self.parsePublish(packet) { messageContinuation?.yield(message) }
+        default:
+            break
+        }
+    }
     private var pingTask: Task<Void, Never>?
     private var receiveTask: Task<Void, Never>?
 
@@ -88,7 +170,9 @@ actor MQTTClient {
                 using: useTLS ? .tls : .tcp
             ))
         case let .webSocket(path):
-            newStream = .webSocket(WebSocketByteStream(host: host, port: port, path: path, useTLS: useTLS))
+            let strict = UserDefaults.standard.bool(forKey: "mqttStrictWSFrames")
+            let streamObj = WebSocketByteStream(host: host, port: port, path: path, useTLS: useTLS, strictBinaryFrames: strict, onTextFrame: { [weak self] in Task { await self?.incrementTextFrame() } })
+            newStream = .webSocket(streamObj)
         }
         stream = newStream
 
@@ -115,7 +199,7 @@ actor MQTTClient {
                 )
                 try await Self.send(connectPacket, over: newStream)
 
-                let connack = try await Self.receivePacket(from: newStream)
+                let connack = try await self.receivePacket(from: newStream)
                 guard connack.count >= 4, connack[0] & 0xF0 == 0x20 else {
                     throw ClientError.connectionFailed("unexpected reply to CONNECT")
                 }
@@ -220,6 +304,16 @@ actor MQTTClient {
         stream?.cancel()
         stream = nil
         isConnected = false
+        endSubscriptions()
+    }
+
+    private func endSubscriptions() {
+        for continuation in pendingSubscriptions.values {
+            continuation.resume(throwing: ClientError.notConnected)
+        }
+        pendingSubscriptions.removeAll()
+        messageContinuation?.finish()
+        messageContinuation = nil
     }
 
     private func startPingLoop(interval: Int) {
@@ -238,17 +332,18 @@ actor MQTTClient {
         try? await Self.send(Data([0xC0, 0x00]), over: stream)
     }
 
-    /// Drains and discards everything the broker sends after the handshake
-    /// (PINGRESP, or anything else) — there's nothing to act on since this
-    /// client never subscribes, but the socket must be read or a TCP-level
-    /// stall can eventually back up the connection.
+    /// Reads everything the broker sends after the handshake. PINGRESP and
+    /// the like are dropped; SUBACK and PUBLISH go to `handleIncoming`. The
+    /// socket must be read either way, or a TCP-level stall can eventually
+    /// back up the connection.
     private func startReceiveLoop(over stream: Stream) {
         receiveTask?.cancel()
         receiveTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
                 do {
-                    _ = try await Self.receivePacket(from: stream)
+                    let packet = try await self.receivePacket(from: stream)
+                    await self.handleIncoming(packet)
                 } catch {
                     await self.handleReceiveFailure()
                     return
@@ -259,6 +354,24 @@ actor MQTTClient {
 
     private func handleReceiveFailure() {
         isConnected = false
+        endSubscriptions()
+    }
+
+    private func readPacketInstance(_ read: @Sendable (Int) async throws -> Data) async throws -> Data {
+        do {
+            return try await Self.readPacket(read)
+        } catch {
+            switch error {
+            case ClientError.malformedLength: diagnosticsState.malformedPackets += 1
+            case ClientError.oversizedPacket: diagnosticsState.oversizedPackets += 1
+            default: break
+            }
+            throw error
+        }
+    }
+
+    private func receivePacket(from stream: Stream) async throws -> Data {
+        try await readPacketInstance { count in try await Self.receiveExactly(count, from: stream) }
     }
 
     private static func send(_ data: Data, over stream: Stream) async throws {
@@ -288,14 +401,7 @@ actor MQTTClient {
     /// compromised broker from making the app allocate gigabytes.
     static let maxIncomingPacketBytes = 64 * 1024
 
-    private static func receivePacket(from stream: Stream) async throws -> Data {
-        try await readPacket { count in try await receiveExactly(count, from: stream) }
-    }
-
-    /// The packet framing and limits, separated from the transport so they
-    /// can be tested with plain bytes. `read(n)` must return exactly n bytes
-    /// or throw.
-    static func readPacket(_ read: (Int) async throws -> Data) async throws -> Data {
+    static func readPacket(_ read: @Sendable (Int) async throws -> Data) async throws -> Data {
         let header = try await read(1)
         var remainingLength = 0
         var multiplier = 1
@@ -308,15 +414,19 @@ actor MQTTClient {
             // MQTT 3.1.1 §2.2.3: at most four length bytes. The old check ran
             // after appending a fifth, so a fifth byte without the
             // continuation bit was accepted (lengths up to ~34 GB).
-            guard lengthBytes.count < 4 else { throw ClientError.connectionFailed("malformed remaining length") }
+            guard lengthBytes.count < 4 else {
+                throw ClientError.malformedLength
+            }
             multiplier *= 128
         }
         guard remainingLength <= maxIncomingPacketBytes else {
-            throw ClientError.connectionFailed("broker sent an oversized packet (\(remainingLength) bytes)")
+            throw ClientError.oversizedPacket(remainingLength)
         }
         let payload = remainingLength > 0 ? try await read(remainingLength) : Data()
         return header + Data(lengthBytes) + payload
     }
+
+    private func incrementTextFrame() { diagnosticsState.textFramesObserved += 1 }
 
     private static func receiveExactly(_ count: Int, from stream: Stream) async throws -> Data {
         switch stream {
@@ -409,6 +519,44 @@ actor MQTTClient {
         return packet
     }
 
+    static func makeSubscribePacket(packetID: UInt16, topic: String) throws -> Data {
+        var body = Data([UInt8(packetID >> 8), UInt8(packetID & 0xFF)])
+        body.append(try encodeString(topic))
+        body.append(0x00) // requested QoS 0
+        return Data([0x82]) + encodeRemainingLength(body.count) + body
+    }
+
+    /// (packet ID, granted) from a SUBACK, or nil if malformed.
+    static func parseSubAck(_ packet: Data) -> (packetID: UInt16, granted: Bool)? {
+        let bytes = [UInt8](packet)
+        guard let body = bodyStart(bytes), bytes.count >= body + 3 else { return nil }
+        let packetID = UInt16(bytes[body]) << 8 | UInt16(bytes[body + 1])
+        return (packetID, bytes[body + 2] != 0x80)
+    }
+
+    /// Topic and payload of a PUBLISH (any QoS), or nil if malformed.
+    static func parsePublish(_ packet: Data) -> Message? {
+        let bytes = [UInt8](packet)
+        guard let first = bytes.first, let body = bodyStart(bytes), bytes.count >= body + 2 else { return nil }
+        let topicLength = Int(bytes[body]) << 8 | Int(bytes[body + 1])
+        var index = body + 2 + topicLength
+        guard bytes.count >= index,
+              let topic = String(bytes: bytes[(body + 2)..<index], encoding: .utf8) else { return nil }
+        if (first >> 1) & 0x03 > 0 { index += 2 } // packet identifier for QoS 1/2
+        guard bytes.count >= index else { return nil }
+        return Message(topic: topic, payload: Data(bytes[index...]))
+    }
+
+    /// Index just past the fixed header (type byte + remaining length).
+    private static func bodyStart(_ bytes: [UInt8]) -> Int? {
+        var index = 1
+        while index < bytes.count, index <= 4 {
+            if bytes[index] & 0x80 == 0 { return index + 1 }
+            index += 1
+        }
+        return nil
+    }
+
     static func makePublishPacket(topic: String, payload: String, retain: Bool) throws -> Data {
         var variableHeader = try encodeString(topic)
         // No packet identifier: QoS 0 publishes omit it entirely per spec.
@@ -482,13 +630,18 @@ private extension ResumeOnceBox where T == Void {
 /// state, `readBuffer`, is touched only by `receiveExactly`, and MQTTClient
 /// only ever has one reader at a time: the CONNACK read during `connect`,
 /// then the receive loop, which starts strictly after it.
+///
+/// The strict-binary-frames setting is injected at creation time from UserDefaults
+/// to avoid global mutable state and allow per-connection control of frame handling.
 private final class WebSocketByteStream: @unchecked Sendable {
     private let session: URLSession
     private let task: URLSessionWebSocketTask
     private let openDelegate: WebSocketOpenDelegate
     private var readBuffer = Data()
+    private let strictBinaryFrames: Bool
+    private let onTextFrame: (() -> Void)?
 
-    init(host: String, port: UInt16, path: String, useTLS: Bool) {
+    init(host: String, port: UInt16, path: String, useTLS: Bool, strictBinaryFrames: Bool, onTextFrame: (() -> Void)? = nil) {
         var components = URLComponents()
         components.scheme = useTLS ? "wss" : "ws"
         components.host = host
@@ -499,6 +652,8 @@ private final class WebSocketByteStream: @unchecked Sendable {
         openDelegate = delegate
         session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         task = session.webSocketTask(with: url, protocols: ["mqtt"])
+        self.strictBinaryFrames = strictBinaryFrames
+        self.onTextFrame = onTextFrame
     }
 
     func open() async throws {
@@ -528,6 +683,11 @@ private final class WebSocketByteStream: @unchecked Sendable {
             case let .data(data):
                 readBuffer.append(data)
             case let .string(string):
+                onTextFrame?()
+                if self.strictBinaryFrames {
+                    throw MQTTClient.ClientError.connectionFailed("Received text frame in MQTT WS stream")
+                }
+                // Diagnostic to help spot misconfigured proxies/brokers that send text frames.
                 readBuffer.append(Data(string.utf8))
             @unknown default:
                 break
@@ -585,4 +745,3 @@ private final class WebSocketOpenDelegate: NSObject, URLSessionWebSocketDelegate
         }
     }
 }
-

@@ -41,7 +41,24 @@ import SwiftData
 import MapKit
 import MeshCore
 
+struct MapActivity: Equatable {
+    let visible: Bool
+    let background: Bool
+
+    var displaying: Bool { visible && !background }
+    func pollsHeardNodes(_ source: MapNodeSource) -> Bool { displaying && source != .contacts }
+    func needsLocation(showOwn: Bool, track: Bool, heatmap: Bool) -> Bool {
+        track || heatmap || (displaying && showOwn)
+    }
+}
+
 struct MapTabView: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var mapVisible = false
+    private var activity: MapActivity {
+        MapActivity(visible: mapVisible, background: scenePhase == .background)
+    }
+
     let connection: DeviceConnection
     let services: DeviceServices
     @Environment(\.modelContext) private var modelContext
@@ -85,6 +102,9 @@ struct MapTabView: View {
     @AppStorage("activeBasemapName") private var activeBasemapName = ""
     @AppStorage("activeBasemapURLTemplate") private var activeBasemapURLTemplate = ""
     @State private var activeOverlay: MKTileOverlay?
+    private var usingOfflinePack: Bool {
+        activeOverlay is MBTilesOverlay || (prefersOfflineOnLaunch && !activeOfflineMapPackPath.isEmpty)
+    }
     @State private var customTileSources: [CustomTileSource] = []
     @State private var showingAddCustomTileSource = false
     /// The region being downloaded for offline use (sheet shown while set).
@@ -101,6 +121,13 @@ struct MapTabView: View {
     /// `LiveTraffic.retention` passes.
     @AppStorage("fadeLiveTrafficLines") private var fadeLiveTraffic = true
     @State private var showingHeatmapClearConfirmation = false
+    @State private var showingMeshCoreMapConsent = false
+    @State private var showingMeshWideConsent = false
+    @State private var showingMeshWideSource = false
+    /// Bumped when the feed source changes, so the reader reconnects.
+    @State private var meshWideSourceRevision = 0
+    @AppStorage(MeshWideTrafficService.enabledKey) private var showMeshWideTraffic = false
+    @AppStorage(MeshCoreMapDirectory.enabledKey) private var useMeshCoreMap = false
     @State private var cachedHeatmapCells: [HeatmapGrid.Cell] = []
     /// Mirrors trackPoints/heatmapSamples emptiness, but only actually
     /// changes value on a real empty<->non-empty transition (SwiftUI skips
@@ -123,6 +150,25 @@ struct MapTabView: View {
         _heatmapSamples = Query(filter: #Predicate<HeatmapSample> { $0.deviceProfileID == profileID })
     }
 
+    /// What MeshCoreMapDirectory filters the MeshCore map for: the
+    /// connected node's position (else this device's) and its radio
+    /// settings. Nil until both are known.
+    private var meshCoreMapFilter: MeshCoreMapDirectory.Filter? {
+        guard let info = connection.selfInfo, info.radioFrequency > 0 else { return nil }
+        let nodeHasPosition = info.latitude != 0 || info.longitude != 0
+        guard let center = nodeHasPosition
+            ? (info.latitude, info.longitude)
+            // Rounded to 0.1° (~10 km): the filter spans hundreds of km, and
+            // passing every GPS jitter on rebuilt the open Map Options menu.
+            : location.currentLocation.map({ (($0.latitude * 10).rounded() / 10, ($0.longitude * 10).rounded() / 10) }) else { return nil }
+        return MeshCoreMapDirectory.Filter(
+            latitude: center.0, longitude: center.1,
+            frequencyMHz: info.radioFrequency, bandwidthKHz: info.radioBandwidth,
+            spreadingFactor: Int(info.radioSpreadingFactor),
+            radiusKm: showMeshWideTraffic && showLiveTraffic ? MeshCoreMapDirectory.meshWideRadiusKm : MeshCoreMapDirectory.radiusKm
+        )
+    }
+
     /// The last path trace (Diagnostics > Tools > Trace Path), drawn hop by
     /// hop from the connected node to the traced contact.
     private var traceRouteSegments: [TraceRoute.Segment] {
@@ -137,8 +183,9 @@ struct MapTabView: View {
         let targetHex = services.diagnostics.lastTraceTargetKeyHex?.lowercased()
         let target = located.first { $0.publicKeyHex.lowercased() == targetHex }.map(point)
         let index = RepeaterIndexCache.shared.index(for: contacts)
-        return TraceRoute.segments(trace: trace, origin: origin, target: target) { hash in
-            MapHopLocator.locate(hash, in: index)
+        let estimates = MeshCoreMapDirectory.isEnabled
+        return TraceRoute.segments(trace: trace, origin: origin, target: target) { hash, previous in
+            MapHopLocator.locate(hash, in: index, after: previous, allowEstimates: estimates)
         }
     }
 
@@ -178,17 +225,23 @@ struct MapTabView: View {
             : cells
     }
 
-    var body: some View {
-        let heatmapCells = cachedHeatmapCells
-        NavigationStack {
+    @ViewBuilder private var mapSurface: some View {
+        if usingOfflinePack && activeOverlay == nil {
+            VStack {
+                Text("Offline map unavailable")
+                Button("Retry") { loadActivePackIfNeeded() }
+                Button("Use Live Map") { setActivePack(nil) }
+            }
+        } else {
             MapContentView(
+                displaying: activity.displaying,
                 connection: connection,
                 overlay: activeOverlay,
                 contacts: visibleContacts,
                 heardNodes: visibleHeardNodes,
                 waypoints: waypoints,
                 trackPoints: trackPoints,
-                heatmapCells: heatmapCells,
+                heatmapCells: cachedHeatmapCells,
                 showHeatmapOverlay: showHeatmapOverlay,
                 showsOwnLocation: showsOwnLocation,
                 recenterRequest: recenterRequest,
@@ -206,9 +259,16 @@ struct MapTabView: View {
                 measurePoints: measurePoints,
                 onMapTap: handleMapTap
             )
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            mapSurface
             // HeardNodeDirectory isn't observable; poll its revision so new
             // adverts appear without rebuilding the map on every packet.
-            .task {
+            .task(id: activity.pollsHeardNodes(nodeSource)) {
+                guard activity.pollsHeardNodes(nodeSource) else { return }
                 var seenRevision = -1
                 while !Task.isCancelled {
                     let directory = HeardNodeDirectory.shared
@@ -220,6 +280,7 @@ struct MapTabView: View {
                 }
             }
             .navigationTitle("Map")
+            .connectionMenuToolbar()
             .keepsNavigationBarVisible()
             #if os(iOS)
             // See ChatsListView's identical fix — this NavigationStack sits
@@ -248,6 +309,10 @@ struct MapTabView: View {
                         hasHeatmapSamples: hasHeatmapSamples,
                         showingHeatmapClearConfirmation: $showingHeatmapClearConfirmation,
                         showingWaypointManager: $showingWaypointManager,
+                        showingMeshCoreMapConsent: $showingMeshCoreMapConsent,
+                        showingMeshWideConsent: $showingMeshWideConsent,
+                        showingMeshWideSource: $showingMeshWideSource,
+                        meshCoreMapFilter: meshCoreMapFilter,
                         isPrewarming: isPrewarming,
                         activeOverlay: activeOverlay,
                         prewarmVisibleArea: prewarmVisibleArea,
@@ -315,6 +380,47 @@ struct MapTabView: View {
             .fileImporter(isPresented: $showingMBTilesImporter, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
                 handleImportResult(result)
             }
+            .alert("Use the MeshCore Map for Paths?", isPresented: $showingMeshCoreMapConsent) {
+                Button("Download") {
+                    useMeshCoreMap = true
+                    if let meshCoreMapFilter {
+                        Task { await MeshCoreMapDirectory.shared.refresh(for: meshCoreMapFilter) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("SwiftMesh downloads the list of repeaters from the official MeshCore map (map.meshcore.io, about 20 MB) and keeps the ones near you on your radio settings. They're used only to place path hops that your contacts and heard nodes can't, shown dashed as estimates. Nothing is uploaded. Updates weekly.")
+            }
+            // Fetches or refilters when on and the stored list is missing,
+            // a week old, or for somewhere else or other radio settings.
+            .task(id: activity.displaying && !usingOfflinePack && useMeshCoreMap ? meshCoreMapFilter.map { "\(Int($0.latitude * 10)),\(Int($0.longitude * 10)),\($0.frequencyMHz),\($0.bandwidthKHz),\($0.spreadingFactor),\($0.radiusKm),\(useMeshCoreMap)" } : nil) {
+                guard activity.displaying, !usingOfflinePack, useMeshCoreMap, !Task.isCancelled else { return }
+                if let meshCoreMapFilter { MeshCoreMapDirectory.shared.refreshIfNeeded(for: meshCoreMapFilter) }
+            }
+            .alert("Show Mesh-Wide Traffic?", isPresented: $showingMeshWideConsent) {
+                Button("Turn On") {
+                    showMeshWideTraffic = true
+                    showLiveTraffic = true
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("While the Map is open, SwiftMesh connects to the source in Mesh-Wide Traffic Source (by default Comchan's free public feed) and reads packets other observers heard, to draw their paths. Nothing is sent into the mesh. The feed sees your connection, its login and the regions you ask for; signing in as your node also shares your node's public key. See the privacy policy.")
+            }
+            // Reads other observers' packets only while the Map is open
+            // with the option on (and a node to sign in with).
+            // onDismiss, not only Done: the fields save as they're typed, so
+            // a swipe-down must apply them (and reconnect) too.
+            .sheet(isPresented: $showingMeshWideSource, onDismiss: {
+                MeshWideTrafficService.shared.clear()
+                meshWideSourceRevision += 1
+            }) {
+                MeshWideFeedSourceView()
+            }
+            .task(id: "\(activity.displaying)-\(usingOfflinePack)-\(showMeshWideTraffic)-\(showLiveTraffic)-\(meshWideSourceRevision)-\(connection.selfInfo?.publicKey.hexString ?? "")") {
+                guard activity.displaying, !usingOfflinePack, !Task.isCancelled, showMeshWideTraffic, showLiveTraffic, let key = connection.selfInfo?.publicKey else { return }
+                let nodeConfig = services.nodeConfig
+                await MeshWideTrafficService.shared.run(publicKey: key, sign: { @MainActor data in await nodeConfig.sign(data) })
+            }
             .alert("Import Failed", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
                 Button("OK", role: .cancel) { importError = nil }
             } message: {
@@ -339,11 +445,19 @@ struct MapTabView: View {
             // running for the rest of the session after one look at the
             // map. Recording a track or the signal heatmap still needs it.
             .onDisappear {
-                if !isRecordingTrack && !isRecordingHeatmap {
-                    location.stopUpdating(reason: "map")
+                mapVisible = false
+                releaseDisplayLocation()
+            }
+            .onChange(of: scenePhase == .background) { _, background in
+                guard mapVisible else { return }
+                if background {
+                    releaseDisplayLocation()
+                } else {
+                    updateLocationUpdates()
                 }
             }
             .onAppear {
+                mapVisible = true
                 updateHeatmapCells()
                 hasTrackPoints = !trackPoints.isEmpty
                 hasHeatmapSamples = !heatmapSamples.isEmpty
@@ -466,11 +580,19 @@ struct MapTabView: View {
         updateLocationUpdates()
     }
 
+    private func releaseDisplayLocation() {
+        if !isRecordingTrack && !isRecordingHeatmap {
+            location.stopUpdating(reason: "map")
+        }
+        needsRecentering = false
+        location.stopUpdating(reason: "recenter")
+    }
+
     private func updateLocationUpdates() {
         if isSharingLocation {
             location.startUpdating(reason: "companionGPS")
         }
-        if showsOwnLocation || isRecordingTrack || isRecordingHeatmap {
+        if activity.needsLocation(showOwn: showsOwnLocation, track: isRecordingTrack, heatmap: isRecordingHeatmap) {
             location.startUpdating(reason: "map")
         } else {
             location.stopUpdating(reason: "map")
@@ -499,9 +621,23 @@ struct MapTabView: View {
     }
 
     private func centerMapOnCurrentLocation() {
-        location.requestAuthorization()
-        location.startUpdating(reason: "map")
+        switch location.authorizationStatus {
+        case .denied, .restricted:
+            ActionToastCenter.shared.show(String(localized: "Location is off for SwiftMesh. Turn it on in Settings."))
+            return
+        case .notDetermined:
+            location.requestAuthorization()
+        default:
+            break
+        }
+        // "recenter" keeps updates running until a fix arrives even with
+        // Show My Location, tracks and heatmap all off (see
+        // recenterMapIfNeeded, which stops it again).
+        location.startUpdating(reason: "recenter")
         needsRecentering = true
+        if location.currentLocation == nil {
+            ActionToastCenter.shared.show(String(localized: "Finding your location…"))
+        }
         recenterMapIfNeeded()
     }
 
@@ -509,6 +645,7 @@ struct MapTabView: View {
         guard needsRecentering, location.currentLocation != nil else { return }
         needsRecentering = false
         recenterRequest = UUID()
+        location.stopUpdating(reason: "recenter")
     }
 
     private func recordTrackPointIfNeeded() {
@@ -561,45 +698,22 @@ struct MapTabView: View {
     /// used to fabricate a track because they lack a phone capture location.
     private func writeNodeWaypointsGPX() -> URL? {
         let xml = nodeWaypointsGPX()
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftMesh-Map-Data.gpx")
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftMesh-Map-Data-\(UUID()).gpx")
         guard (try? xml.write(to: url, atomically: true, encoding: .utf8)) != nil else { return nil }
         return url
     }
 
     private func nodeWaypointsGPX() -> String {
-        var lines = [
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
-            "<gpx version=\"1.1\" creator=\"SwiftMesh\" xmlns=\"http://www.topografix.com/GPX/1/1\">"
-        ]
-        for contact in visibleContacts {
-            let name = xmlEscaped(contact.advertisedName)
-            let type = xmlEscaped(contact.typeRawValue == ContactType.repeater.rawValue ? "Repeater" : contact.typeRawValue == ContactType.room.rawValue ? "Room Server" : "Mesh Node")
-            lines.append("  <wpt lat=\"\(contact.latitude)\" lon=\"\(contact.longitude)\"><name>\(name)</name><type>\(type)</type></wpt>")
+        var points = visibleContacts.map { contact in
+            let type = contact.typeRawValue == ContactType.repeater.rawValue ? "Repeater"
+                : contact.typeRawValue == ContactType.room.rawValue ? "Room Server" : "Mesh Node"
+            return GPXWaypoint(name: contact.advertisedName, type: type,
+                               latitude: contact.latitude, longitude: contact.longitude)
         }
-        for waypoint in waypoints {
-            let name = xmlEscaped(waypoint.name)
-            let type = xmlEscaped(waypoint.waypointType)
-            lines.append("  <wpt lat=\"\(waypoint.latitude)\" lon=\"\(waypoint.longitude)\"><name>\(name)</name><type>\(type)</type></wpt>")
-        }
-        if !trackPoints.isEmpty {
-            lines.append("  <trk><name>SwiftMesh Local Track</name><trkseg>")
-            let formatter = ISO8601DateFormatter()
-            for point in trackPoints {
-                lines.append("    <trkpt lat=\"\(point.latitude)\" lon=\"\(point.longitude)\"><time>\(formatter.string(from: point.recordedAt))</time></trkpt>")
-            }
-            lines.append("  </trkseg></trk>")
-        }
-        lines.append("</gpx>")
-        return lines.joined(separator: "\n")
-    }
-
-    private func xmlEscaped(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&apos;")
+        points += waypoints.map { GPXWaypoint(name: $0.name, type: $0.waypointType,
+                                               latitude: $0.latitude, longitude: $0.longitude) }
+        let track = trackPoints.map { GPXTrackPoint(latitude: $0.latitude, longitude: $0.longitude, recordedAt: $0.recordedAt) }
+        return GPXWriter.document(waypoints: points, track: track)
     }
 
     /// Where imported MBTiles packs live — Application Support so they
@@ -613,7 +727,7 @@ struct MapTabView: View {
     private func refreshOfflinePacks() {
         let directory = Self.offlineMapsDirectory
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        offlinePacks = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        offlinePacks = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
     }
 
     private func packDisplayName(_ url: URL) -> String {
@@ -639,10 +753,7 @@ struct MapTabView: View {
         var destination = directory.appendingPathComponent(source.lastPathComponent)
         if destination.pathExtension.isEmpty { destination.appendPathExtension("mbtiles") }
         do {
-            if FileManager.default.fileExists(atPath: destination.path) {
-                try FileManager.default.removeItem(at: destination)
-            }
-            try FileManager.default.copyItem(at: source, to: destination)
+            try OfflinePack.install(from: source, to: destination)
         } catch {
             importError = "Couldn't save the imported map: \(error.localizedDescription)"
             return
@@ -700,11 +811,8 @@ struct MapTabView: View {
     private func loadActivePackIfNeeded() {
         guard activeOverlay == nil else { return }
         if prefersOfflineOnLaunch, !activeOfflineMapPackPath.isEmpty {
-            let url = URL(fileURLWithPath: activeOfflineMapPackPath)
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                activeOfflineMapPackPath = ""
-                return
-            }
+            guard let url = OfflinePack.restoredURL(path: activeOfflineMapPackPath, directory: Self.offlineMapsDirectory)
+            else { return }
             setActivePack(url)
         } else if !activeBasemapURLTemplate.isEmpty {
             activeOverlay = Basemap.tileOverlay(urlTemplate: activeBasemapURLTemplate)
@@ -745,6 +853,7 @@ private struct LocationChangeObserver: View {
 /// reads now live here instead, so only this view (not MapTabView, and
 /// not the sibling toolbar item) re-renders on a location change.
 private struct MapContentView: View {
+    let displaying: Bool
     let connection: DeviceConnection
     let overlay: MKTileOverlay?
     let contacts: [PersistedContact]
@@ -770,27 +879,50 @@ private struct MapContentView: View {
     let allContacts: [PersistedContact]
     @AppStorage("showLiveTrafficOverlay") private var showsLiveTraffic = false
     @AppStorage("fadeLiveTrafficLines") private var fadeLiveTraffic = true
-    /// Ticks while live traffic is shown so lines fade between packets.
+    @AppStorage(MeshWideTrafficService.enabledKey) private var showsMeshWideTraffic = false
+    private var meshWide: MeshWideTrafficService { .shared }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// Refresh at the next arrival, fade step or history expiry.
     @State private var trafficClock = Date.now
 
     /// Set when lines don't fade, so they can be cleared by hand.
     private var clearTraffic: (() -> Void)? {
-        fadeLiveTraffic ? nil : { diagnostics.clearRecentTraffic() }
+        guard !fadeLiveTraffic else { return nil }
+        return {
+            diagnostics.clearRecentTraffic()
+            if showsMeshWideTraffic { meshWide.clearTraffic() }
+        }
     }
 
-    /// Packets heard recently, drawn hop by hop.
-    private var trafficSegments: [LiveTraffic.Segment] {
-        guard showsLiveTraffic, !diagnostics.recentTraffic.isEmpty else { return [] }
+    private func trafficOverlays() -> LiveTraffic.Display {
+        var display = LiveTraffic.Display()
+        guard displaying, showsLiveTraffic else { return display }
         let locate = trafficLocator()
-        return LiveTraffic.segments(packets: diagnostics.recentTraffic, now: max(trafficClock, .now), receiver: trafficReceiver,
-                                    fadeAfter: fadeLiveTraffic ? LiveTraffic.fadeDuration : nil, locate: locate)
+        let now = max(trafficClock, .now)
+        display.add(packets: diagnostics.mapTraffic, now: now, receiver: trafficReceiver,
+                    fade: fadeLiveTraffic, reduceMotion: reduceMotion, locate: locate)
+        for (observer, packets) in meshWidePacketsByObserver {
+            display.add(packets: packets, now: now, receiver: observer, fade: fadeLiveTraffic,
+                        reduceMotion: reduceMotion, observer: true, locate: locate)
+        }
+        display.flights.sort { $0.receivedAt < $1.receivedAt }
+        return display
     }
 
-    /// The last few seconds' packets, each animated travelling its path.
-    private var trafficFlights: [LiveTraffic.Flight] {
-        guard showsLiveTraffic, !diagnostics.recentTraffic.isEmpty else { return [] }
-        return LiveTraffic.flights(packets: diagnostics.recentTraffic, after: .now.addingTimeInterval(-10),
-                                   receiver: trafficReceiver, locate: trafficLocator())
+    /// Other observers' packets grouped by where the observer is. Observers
+    /// that can't be placed (not a contact, not heard, not on the MeshCore
+    /// map) are left out: their paths would have no end.
+    private var meshWidePacketsByObserver: [(TraceRoute.Point, [LiveTraffic.Packet])] {
+        guard showsMeshWideTraffic, !meshWide.packets.isEmpty else { return [] }
+        let index = RepeaterIndexCache.shared.index(for: allContacts)
+        var grouped: [String: [LiveTraffic.Packet]] = [:]
+        for packet in meshWide.packets {
+            grouped[packet.observerKeyHex, default: []].append(packet.mapPacket)
+        }
+        return grouped.compactMap { key, packets in
+            guard let node = index.node(keyHex: key), let lat = node.latitude, let lon = node.longitude else { return nil }
+            return (TraceRoute.Point(latitude: lat, longitude: lon), packets)
+        }
     }
 
     private var trafficReceiver: TraceRoute.Point? {
@@ -805,7 +937,7 @@ private struct MapContentView: View {
         var cache: [Data: TraceRoute.Point?] = [:]
         return { hash in
             if let cached = cache[hash] { return cached }
-            let point = MapHopLocator.locate(hash, in: index)
+            let point = MapHopLocator.locate(hash, in: index, after: nil, allowEstimates: false)?.point
             cache[hash] = point
             return point
         }
@@ -881,7 +1013,7 @@ private struct MapContentView: View {
 
     var body: some View {
         // Once per render: the legend used to recompute it as well.
-        let segments = trafficSegments
+        let traffic = trafficOverlays()
         return ZStack(alignment: .bottomTrailing) {
             MeshMapView(
                 overlay: overlay,
@@ -892,10 +1024,11 @@ private struct MapContentView: View {
                 trackPoints: trackPoints,
                 heatmapCells: showHeatmapOverlay ? heatmapCells : [],
                 routeSegments: routeSegments,
-                trafficSegments: segments,
-                trafficFlights: trafficFlights,
-                ownLocation: showsOwnLocation ? location.currentLocation : nil,
+                trafficSegments: traffic.segments,
+                trafficFlights: traffic.flights,
+                ownLocation: displaying && showsOwnLocation ? location.currentLocation : nil,
                 recenterRequest: recenterRequest,
+                recenterLocation: location.currentLocation,
                 markerIcon: markerIcon,
                 markerColor: markerColor,
                 heatmapColor: heatmapColor,
@@ -938,29 +1071,16 @@ private struct MapContentView: View {
                     routeLegend
                 }
                 if showsLiveTraffic {
-                    trafficLegend(isEmpty: segments.isEmpty)
+                    trafficLegend(isEmpty: traffic.segments.isEmpty && traffic.flights.isEmpty)
                 }
             }
             .padding(12)
         }
-        // Ticks so lines fade smoothly — twice a second while any line is
-        // still fading, then stops redrawing until the next packet. Without
-        // fading, once a minute so old lines expire.
-        .task(id: "\(showsLiveTraffic)-\(fadeLiveTraffic)") {
-            var wasFading = false
-            while showsLiveTraffic, !Task.isCancelled {
-                guard fadeLiveTraffic else {
-                    try? await Task.sleep(for: .seconds(60))
-                    trafficClock = .now
-                    continue
-                }
-                let newest = diagnostics.recentTraffic.last?.receivedAt
-                let fading = newest.map { Date.now.timeIntervalSince($0) <= LiveTraffic.fadeDuration + 1 } ?? false
-                try? await Task.sleep(for: fading ? .milliseconds(500) : .seconds(1))
-                // One more tick after the last line fades, to clear it.
-                if fading || wasFading { trafficClock = .now }
-                wasFading = fading
-            }
+        .task(id: traffic.nextRefresh) {
+            guard let deadline = traffic.nextRefresh else { return }
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            guard !Task.isCancelled else { return }
+            trafficClock = .now
         }
     }
 
@@ -972,6 +1092,13 @@ private struct MapContentView: View {
                     Capsule().fill(kind.color).frame(width: 14, height: 4)
                     Text(kind.title).font(.caption2)
                 }
+            }
+            // Live counts belong here, on the map: in Map Options they
+            // rebuilt the open menu every second and scrolled it to the top.
+            if showsMeshWideTraffic, meshWide.status == .receiving {
+                Text("Mesh-wide: \(meshWide.packets.count) packets, \(meshWide.observerCount) observers")
+                    .font(.caption2).foregroundStyle(.secondary)
+                    .monospacedDigit()
             }
             if isEmpty {
                 Text("Listening…").font(.caption2).foregroundStyle(.secondary)
@@ -1045,6 +1172,14 @@ private struct MapOptionsMenu: View {
     let hasHeatmapSamples: Bool
     @Binding var showingHeatmapClearConfirmation: Bool
     @Binding var showingWaypointManager: Bool
+    @Binding var showingMeshCoreMapConsent: Bool
+    @Binding var showingMeshWideConsent: Bool
+    @Binding var showingMeshWideSource: Bool
+    @AppStorage(MeshWideTrafficService.enabledKey) private var showMeshWideTraffic = false
+    private var meshWide: MeshWideTrafficService { .shared }
+    let meshCoreMapFilter: MeshCoreMapDirectory.Filter?
+    @AppStorage(MeshCoreMapDirectory.enabledKey) private var useMeshCoreMap = false
+    private var meshCoreMap: MeshCoreMapDirectory { .shared }
     let isPrewarming: Bool
     let activeOverlay: MKTileOverlay?
     let prewarmVisibleArea: () async -> Void
@@ -1063,6 +1198,35 @@ private struct MapOptionsMenu: View {
     let setMeasuring: (Bool) -> Void
     let hasMeasurePoints: Bool
     let clearMeasurement: () -> Void
+
+    /// What Show Mesh-Wide Traffic is doing, for the menu.
+    private var meshWideStatus: String {
+        switch meshWide.status {
+        case .idle: String(localized: "Waiting for a connected node")
+        case .connecting: String(localized: "Connecting to the broker…")
+        // No live counts here (they're in the map's traffic legend): any
+        // value that changes while the menu is open rebuilds it and
+        // scrolls it back to the top.
+        case .receiving: useMeshCoreMap
+            ? String(localized: "Receiving mesh-wide traffic")
+            : String(localized: "Receiving · turn on Use MeshCore Map for Paths to place observers")
+        case .refused: String(localized: "This source doesn't allow reading with this login")
+        case .needsRegion: String(localized: "Set your region (IATA code) in Settings › MeshCore MQTT Network")
+        case .needsBrokerSettings: MeshWideFeedSettings.source == .custom
+            ? String(localized: "Enter a broker in Mesh-Wide Traffic Source")
+            : String(localized: "Set up MeshCore MQTT Network in Settings")
+        case let .failed(reason): String(localized: "Couldn't connect: \(reason)")
+        }
+    }
+
+    /// "42 repeaters nearby · updated 3 days ago", or why there are none.
+    private var meshCoreMapStatus: String {
+        if meshCoreMapFilter == nil { return String(localized: "Connect a radio to download") }
+        if meshCoreMap.lastFailed && meshCoreMap.updatedAt == nil { return String(localized: "Couldn't reach the MeshCore map") }
+        guard let updatedAt = meshCoreMap.updatedAt else { return String(localized: "Not downloaded yet") }
+        let age = updatedAt.formatted(.relative(presentation: .named))
+        return String(localized: "\(meshCoreMap.entries.count) repeaters nearby · updated \(age)")
+    }
 
     var body: some View {
         Menu {
@@ -1104,10 +1268,48 @@ private struct MapOptionsMenu: View {
             if showLiveTraffic {
                 Toggle("Fade Traffic Lines", isOn: $fadeLiveTraffic)
             }
+            Toggle("Show Mesh-Wide Traffic", isOn: Binding(
+                get: { showMeshWideTraffic && showLiveTraffic },
+                set: { on in
+                    if on {
+                        showingMeshWideConsent = true
+                    } else {
+                        showMeshWideTraffic = false
+                        meshWide.clear()
+                    }
+                }
+            ))
+            if showMeshWideTraffic && showLiveTraffic {
+                Text(meshWideStatus)
+            }
+            Button("Mesh-Wide Traffic Source…", systemImage: "antenna.radiowaves.left.and.right.circle") {
+                showingMeshWideSource = true
+            }
             if hasHeatmapSamples {
                 Button("Clear Heatmap Data", role: .destructive) {
                     showingHeatmapClearConfirmation = true
                 }
+            }
+            Divider()
+            Toggle("Use MeshCore Map for Paths", isOn: Binding(
+                get: { useMeshCoreMap },
+                set: { on in
+                    if on {
+                        showingMeshCoreMapConsent = true
+                    } else {
+                        useMeshCoreMap = false
+                        meshCoreMap.clear()
+                    }
+                }
+            ))
+            if useMeshCoreMap {
+                Button(meshCoreMap.isUpdating ? "Updating MeshCore Map…" : "Update MeshCore Map Data", systemImage: "arrow.clockwise") {
+                    if let meshCoreMapFilter {
+                        Task { await meshCoreMap.refresh(for: meshCoreMapFilter) }
+                    }
+                }
+                .disabled(meshCoreMap.isUpdating || meshCoreMapFilter == nil)
+                Text(meshCoreMapStatus)
             }
             Divider()
             Toggle("Measure Distance", isOn: Binding(
@@ -1154,6 +1356,10 @@ private struct MapOptionsMenu: View {
             Button("Import Offline Map (MBTiles)…", systemImage: "square.and.arrow.down") {
                 showingMBTilesImporter = true
             }
+            if let offline = activeOverlay as? MBTilesOverlay {
+                Text("Offline tiles · \(offline.reader.url.lastPathComponent)")
+                Text("Automatic map directory and traffic feed updates paused")
+            }
             if !offlinePacks.isEmpty {
                 Menu("Offline Maps") {
                     Button("None (Live Map)") { setActivePack(nil) }
@@ -1180,17 +1386,38 @@ private extension MapWaypoint {
 /// that node; a short hop prefix is the one located repeater or room
 /// matching it among contacts and nodes heard advertising. Lines are only
 /// drawn where that's unambiguous — the map doesn't guess, unlike the
-/// "Name?" labels under messages.
+/// "Name?" labels under messages. With the MeshCore map on
+/// (`allowEstimates`), a hop it can't pin down is placed at the candidate
+/// nearest the previous hop, within `maximumEstimateKm`, and marked as an
+/// estimate so it's drawn dashed.
 enum MapHopLocator {
-    static func locate(_ hash: Data, in index: RepeaterResolver.Index) -> TraceRoute.Point? {
+    /// Further than a plausible LoRa hop; a nearer candidate is missing.
+    static let maximumEstimateKm: Double = 150
+
+    static func locate(
+        _ hash: Data,
+        in index: RepeaterResolver.Index,
+        after previous: TraceRoute.Point?,
+        allowEstimates: Bool
+    ) -> TraceRoute.Located? {
         let candidates: [RepeaterResolver.Candidate]
         if hash.count == 32 {
             candidates = index.node(keyHex: hash.hexString).map { [$0] } ?? []
         } else {
             candidates = index.relays(matching: hash.hexString).filter(\.hasPosition)
         }
-        guard candidates.count == 1, let lat = candidates[0].latitude, let lon = candidates[0].longitude else { return nil }
-        return TraceRoute.Point(latitude: lat, longitude: lon)
+        if candidates.count == 1, let lat = candidates[0].latitude, let lon = candidates[0].longitude,
+           !candidates[0].fromMap || allowEstimates {
+            return TraceRoute.Located(point: TraceRoute.Point(latitude: lat, longitude: lon), isEstimated: candidates[0].fromMap)
+        }
+        guard allowEstimates, candidates.count > 1, let previous else { return nil }
+        let nearest = candidates.compactMap { candidate -> (TraceRoute.Point, Double)? in
+            guard let lat = candidate.latitude, let lon = candidate.longitude else { return nil }
+            let km = MeshCoreMapDirectory.distanceKm(previous.latitude, previous.longitude, lat, lon)
+            return (TraceRoute.Point(latitude: lat, longitude: lon), km)
+        }.min { $0.1 < $1.1 }
+        guard let nearest, nearest.1 <= maximumEstimateKm else { return nil }
+        return TraceRoute.Located(point: nearest.0, isEstimated: true)
     }
 }
 

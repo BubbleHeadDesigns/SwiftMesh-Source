@@ -25,6 +25,10 @@ final class NodeConfigService {
         self.session = session
     }
 
+    func detach() {
+        session = nil
+    }
+
     func setName(_ name: String) async -> Bool { await run { try await $0.setName(name) } }
 
     func setLocation(latitude: Double, longitude: Double) async -> Bool {

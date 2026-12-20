@@ -39,16 +39,7 @@ public enum TransportKind: Sendable, Hashable {
     }
 }
 
-/// Live progress for the contact and message catch-up that begins as soon
-/// as a session connects. Built purely by observing events the dispatcher
-/// already fans out to every subscriber (`EventDispatcher.dispatch` yields
-/// each event to ALL active subscriptions, not just the one that triggered
-/// it — confirmed by reading it directly) — so this never competes with,
-/// delays, or risks breaking `ContactSyncService`'s/`MessagingCenter`'s own
-/// fetches. Scoped to just the initial catch-up window after connecting:
-/// the tracking task stops itself once both rounds finish, so a single
-/// message arriving live during ordinary later use can't make this
-/// reappear.
+/// Progress reported by the initial contact mirror and queued-message drain.
 public struct ConnectionSyncProgress: Equatable, Sendable {
     public var contactsLoaded = 0
     public var contactsTotal: Int?
@@ -103,25 +94,36 @@ public final class DeviceConnection: Identifiable {
     public private(set) var deviceInfo: DeviceCapabilities?
     public private(set) var selfInfo: SelfInfo?
     public private(set) var batteryInfo: BatteryInfo?
+    private(set) var batteryObservedAt: Date?
     public private(set) var lastError: String?
     public private(set) var reconnectAttempt = 0
     public private(set) var needsPairingRecovery = false
+    var hasUnsavedIncomingMessages = false
     public private(set) var syncProgress: ConnectionSyncProgress = .idle
 
     private var session: MeshCoreSession?
     private let makeTransport: @Sendable () async -> any MeshTransport
     private var stateTask: Task<Void, Never>?
-    private var syncProgressTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var userInitiatedDisconnect = false
+    // A restored link may arrive before the hub has selected a profile.
+    // Only an explicit connect request arms background recovery.
+    private var wantsConnection = false
     /// The session reports `.connected` as soon as the Bluetooth or TCP
     /// link opens, before the node has answered appStart. Shown as-is, a
     /// Wi-Fi profile pointed at the wrong address (any listening port)
     /// read "Connected" with no node behind it. While the handshake is
     /// pending, that `.connected` is held and the state stays
     /// connecting/reconnecting; it is released once start() succeeds.
+    // A stream ending and appStart throwing can describe the same outage.
+    private var sessionEnded = false
     private var handshakePending = false
+    private var traceID = ""
+    private var startedAt = ContinuousClock.now
+
+    private func trace(_ event: String) {
+        bleLog("session=\(traceID) elapsed=\(startedAt.duration(to: .now)) \(event)")
+    }
     private var connectedHeldDuringHandshake = false
 
     /// Identifies the in-flight `startSession` attempt `attemptWatchdogTask`
@@ -154,6 +156,8 @@ public final class DeviceConnection: Identifiable {
     /// layer can stop auto-reconnecting (BLE keeps a pending connect alive
     /// across app suspension otherwise).
     var onUserDisconnect: (() -> Void)?
+    /// After explicit stop, only if a new session has not taken ownership.
+    var onSessionStopped: (() -> Void)?
     /// True from the moment `startSession` begins an attempt until that
     /// attempt resolves (`.connected`, `.failed` or `.disconnected`). While it
     /// is set, `connect()` and `linkBecameAvailable()` leave the attempt alone:
@@ -185,10 +189,10 @@ public final class DeviceConnection: Identifiable {
     @discardableResult
     public func refreshNodeInfo() async -> Bool {
         guard let session, state == .connected,
-              let info = try? await session.sendAppStart() else { return false }
+              let info = try? await session.sendAppStart(), self.session === session else { return false }
         selfInfo = info
         onSelfInfoUpdated?(info)
-        if let capabilities = try? await session.queryDevice() {
+        if let capabilities = try? await session.queryDevice(), self.session === session {
             deviceInfo = capabilities
         }
         return true
@@ -201,14 +205,33 @@ public final class DeviceConnection: Identifiable {
         // one mid-handshake) just to rebuild it. A genuinely stuck attempt is
         // restarted by the attempt watchdog through `restartAttempt()`, which
         // bypasses this check.
-        if case .connected = state { return }
+        if case .connected = state, wantsConnection { return }
         if attemptInFlight { return }
         restartAttempt()
     }
 
+    /// A one-shot queue signal may have arrived while the process was suspended.
+    /// Only the selected radio may use this path. Auto-fetch stays off until
+    /// MessagingCenter has installed its reliable message subscription.
+    func resumeAfterBackground() {
+        guard wantsConnection, !needsPairingRecovery, !attemptInFlight else { return }
+        if state == .connected, let session, !sessionEnded {
+            Task { [weak self] in
+                guard let self, self.session === session, self.state == .connected,
+                      self.wantsConnection, !self.sessionEnded else { return }
+                await session.requestMessageDrain()
+            }
+        } else if case .reconnecting = state, reconnectAttempt > 0 {
+            // Expedite a sleeping retry without resetting its backoff history.
+            reconnectTask?.cancel()
+            reconnectTask = nil
+            startSession(reconnectingAttempt: reconnectAttempt)
+        }
+    }
+
     /// Starts a fresh attempt unconditionally, resetting the backoff.
     private func restartAttempt() {
-        userInitiatedDisconnect = false
+        wantsConnection = true
         reconnectAttempt = 0
         needsPairingRecovery = false
         reconnectTask?.cancel()
@@ -220,7 +243,7 @@ public final class DeviceConnection: Identifiable {
     /// in range, possibly while the app was in the background. Start a
     /// session over it now instead of waiting out the backoff timer.
     func linkBecameAvailable() {
-        guard !userInitiatedDisconnect else { return }
+        guard wantsConnection, !needsPairingRecovery else { return }
         if case .connected = state { return }
         // A session start already in flight is the one this link belongs to
         // (it picks the ready link up in `BLECentral.connect(to:)`); starting
@@ -236,7 +259,7 @@ public final class DeviceConnection: Identifiable {
 
     public func disconnect() async {
         onUserDisconnect?()
-        userInitiatedDisconnect = true
+        wantsConnection = false
         attemptInFlight = false
         connectionLostReminderScheduled = false
         NotificationManager.shared.cancelConnectionLostReminder(deviceProfileID: profileID)
@@ -247,8 +270,6 @@ public final class DeviceConnection: Identifiable {
         reconnectTask = nil
         stateTask?.cancel()
         stateTask = nil
-        syncProgressTask?.cancel()
-        syncProgressTask = nil
         startTask?.cancel()
         startTask = nil
         // Take the session out BEFORE awaiting its stop(): a Connect tapped
@@ -257,13 +278,20 @@ public final class DeviceConnection: Identifiable {
         // session (holding the link) while the UI said Disconnected.
         let stopping = session
         session = nil
-        await stopping?.stop()
+        if let stopping {
+            let stop = Task { await stopping.stop() }
+            await waitBounded(for: stop, timeout: .seconds(8), what: "explicit session stop")
+        }
         // A new attempt began while stopping (connect() sets a fresh
         // attempt ID); its state is its own to report.
-        guard currentAttemptID == nil else { return }
+        guard currentAttemptID == nil, !wantsConnection else { return }
+        onSessionStopped?()
+        let publish = state != .disconnected
         state = .disconnected
+        reconnectAttempt = 0
         needsPairingRecovery = false
         syncProgress = .idle
+        if publish { onConnectionStateChanged?(self, .disconnected) }
     }
 
     private func startSession(reconnectingAttempt: Int?) {
@@ -283,8 +311,6 @@ public final class DeviceConnection: Identifiable {
         previousStart?.cancel()
         stateTask?.cancel()
         stateTask = nil
-        syncProgressTask?.cancel()
-        syncProgressTask = nil
         syncProgress = .idle
         session = nil
 
@@ -303,7 +329,7 @@ public final class DeviceConnection: Identifiable {
         attemptWatchdogTask?.cancel()
         attemptWatchdogTask = Task { [weak self] in
             try? await Task.sleep(for: Self.attemptStaleAfter)
-            guard let self, !Task.isCancelled, !self.userInitiatedDisconnect else { return }
+            guard let self, !Task.isCancelled, self.wantsConnection else { return }
             guard self.currentAttemptID == attemptID else { return }
             switch self.state {
             case .connecting, .reconnecting:
@@ -330,15 +356,20 @@ public final class DeviceConnection: Identifiable {
             // A newer attempt cancels this one; the bounded waits above don't
             // observe that, so check before building a session that would
             // run alongside the newer attempt's.
-            guard !Task.isCancelled, !self.userInitiatedDisconnect else { return }
+            guard !Task.isCancelled, self.wantsConnection else { return }
 
             let transport = await self.makeTransport()
-            guard !Task.isCancelled, !self.userInitiatedDisconnect else { return }
+            guard !Task.isCancelled, self.wantsConnection else { return }
             let newSession = MeshCoreSession(transport: transport)
+            self.sessionEnded = false
+            self.traceID = String(UUID().uuidString.prefix(8))
+            self.startedAt = .now
+            self.trace("start retry=\(reconnectingAttempt ?? 0)")
+            self.batteryInfo = nil
+            self.batteryObservedAt = nil
             self.session = newSession
             self.deviceInfo = nil
             self.onNewSession?(newSession)
-            self.trackInitialSync(for: newSession)
 
             // Subscribe here, before start(), so the stream's replayed first
             // value is always the fresh session's initial `.disconnected`.
@@ -347,6 +378,7 @@ public final class DeviceConnection: Identifiable {
             // every later `.disconnected` is real, including one that
             // happens before the session ever reports `.connected`.
             let states = await newSession.connectionState
+            guard !Task.isCancelled, self.session === newSession else { return }
             self.stateTask = Task { [weak self] in
                 var isReplay = true
                 for await newState in states {
@@ -358,24 +390,36 @@ public final class DeviceConnection: Identifiable {
 
             self.handshakePending = true
             self.connectedHeldDuringHandshake = false
+            var stage = "transport/appStart"
             do {
                 try await newSession.start(reconnectingAttempt: reconnectingAttempt)
+                guard !Task.isCancelled, self.session === newSession else { return }
+                guard !self.sessionEnded else { return }
+                self.trace("appStart answered")
                 self.releaseHeldConnection(from: newSession)
-                self.selfInfo = await newSession.currentSelfInfo
+                let identity = await newSession.currentSelfInfo
+                guard !Task.isCancelled, self.session === newSession, !self.sessionEnded else { return }
+                self.selfInfo = identity
                 if let selfInfo = self.selfInfo {
                     self.onSelfInfoUpdated?(selfInfo)
                 }
+                stage = "deviceQuery"
                 let info = try await newSession.queryDevice()
+                guard !Task.isCancelled, self.session === newSession, !self.sessionEnded else { return }
                 self.deviceInfo = info
-                self.batteryInfo = try? await newSession.getBattery()
+                let battery = try? await newSession.getBattery()
+                guard !Task.isCancelled, self.session === newSession, !self.sessionEnded else { return }
+                self.batteryInfo = battery
+                self.batteryObservedAt = battery == nil ? nil : .now
                 self.lastError = nil
             } catch {
+                guard !Task.isCancelled, self.session === newSession else { return }
                 // start() failed (its .failed state drives the retry), or
                 // queryDevice did after a good handshake; either way nothing
                 // is held any more.
                 self.handshakePending = false
                 self.connectedHeldDuringHandshake = false
-                bleLog("session start/queryDevice failed: \(error)")
+                self.trace("failure stage=\(stage) type=\(type(of: error)) code=\((error as NSError).code)")
                 // A cancelled attempt (disconnecting, or a newer connect
                 // replacing this one) isn't a failure to show. Anything else
                 // is shown in words; the log above keeps the raw error.
@@ -409,67 +453,17 @@ public final class DeviceConnection: Identifiable {
         waiter.cancel()
     }
 
-    /// Passively observes the same events `ContactSyncService` and
-    /// `MessagingCenter` are already consuming via their own dispatcher
-    /// subscriptions — `EventDispatcher.dispatch` fans each event out to
-    /// every subscriber, so this neither steals from nor delays their
-    /// fetches. Attached via `onNewSession` (before `session.start()`), so
-    /// it can't miss anything dispatched from the very first event onward.
-    /// Stops itself once both the contacts round and the post-reconnect
-    /// message drain have each reported completion once, so it can't
-    /// resurface for a single message arriving later during ordinary live
-    /// use — only the initial catch-up window this was asked for.
-    private func trackInitialSync(for session: MeshCoreSession) {
-        // Filtered at dispatch time (see `MeshCoreSession.events(filter:)`),
-        // so unrelated traffic — RX log entries, advertisements, telemetry —
-        // never enters this subscription's 100-slot bounded buffer and can't
-        // evict the events that matter. A missed `.contactsEnd` or
-        // `.noMoreMessages` here wouldn't break anything functional, but it
-        // would leave the status bar saying "syncing" until the next
-        // reconnect. The `.contact` burst itself (several hundred on a busy
-        // mesh) still has to fit, but the work per event below is a few
-        // property writes — far lighter than ContactSyncService's SwiftData
-        // mirroring of the same events.
-        let filter = EventFilter.eventType { event in
-            switch event {
-            case .contactsStart, .contact, .contactsEnd,
-                 .contactMessageReceived, .roomMessageReceived, .channelMessageReceived, .channelDataReceived,
-                 .noMoreMessages:
-                true
-            default:
-                false
-            }
-        }
-        syncProgressTask = Task { [weak self] in
-            guard let self else { return }
-            var contactsDone = false
-            var messagesDone = false
-            for await event in await session.events(filter: filter) {
-                if Task.isCancelled { return }
-                switch event {
-                case let .contactsStart(count):
-                    self.syncProgress.isSyncingContacts = true
-                    self.syncProgress.contactsTotal = count
-                    self.syncProgress.contactsLoaded = 0
-                case .contact:
-                    self.syncProgress.contactsLoaded += 1
-                case .contactsEnd:
-                    self.syncProgress.isSyncingContacts = false
-                    contactsDone = true
-                case .contactMessageReceived, .roomMessageReceived, .channelMessageReceived, .channelDataReceived:
-                    self.syncProgress.isSyncingMessages = true
-                    self.syncProgress.messagesLoaded += 1
-                case .noMoreMessages:
-                    self.syncProgress.isSyncingMessages = false
-                    messagesDone = true
-                default:
-                    continue
-                }
-                if contactsDone && messagesDone {
-                    return
-                }
-            }
-        }
+    func updateContactSync(for source: MeshCoreSession, loaded: Int?, total: Int?) {
+        guard session === source else { return }
+        syncProgress.isSyncingContacts = loaded != nil
+        syncProgress.contactsLoaded = loaded ?? 0
+        syncProgress.contactsTotal = total
+    }
+
+    func updateMessageSync(for source: MeshCoreSession, loaded: Int?) {
+        guard session === source else { return }
+        syncProgress.isSyncingMessages = loaded != nil
+        syncProgress.messagesLoaded = loaded ?? 0
     }
 
     /// The node answered appStart: report the `.connected` held while
@@ -485,8 +479,18 @@ public final class DeviceConnection: Identifiable {
     private func handle(_ newState: ConnectionState, from session: MeshCoreSession) {
         // Ignore updates from a session we've since superseded or torn down.
         guard self.session === session else { return }
+        guard !sessionEnded else {
+            trace("ignored late state after terminal event")
+            return
+        }
+        switch newState {
+        case .failed, .disconnected:
+            sessionEnded = true
+            trace("ended handshakePending=\(handshakePending)")
+        default: break
+        }
         if handshakePending, case .connected = newState {
-            bleLog("DeviceConnection[\(displayName)] link open, waiting for the node to answer")
+            trace("link open, waiting for appStart")
             connectedHeldDuringHandshake = true
             return
         }
@@ -517,7 +521,7 @@ public final class DeviceConnection: Identifiable {
             fallthrough
         case .disconnected:
             attemptWatchdogTask?.cancel()
-            guard !userInitiatedDisconnect else { return }
+            guard wantsConnection else { return }
             // Scheduled once per outage, not per failed retry, so retries
             // don't keep pushing the reminder back.
             if !connectionLostReminderScheduled {
@@ -526,10 +530,10 @@ public final class DeviceConnection: Identifiable {
             }
             scheduleReconnect()
         case .connected:
-            if connectionLostReminderScheduled {
-                connectionLostReminderScheduled = false
-                NotificationManager.shared.cancelConnectionLostReminder(deviceProfileID: profileID)
-            }
+            // The OS can retain a reminder across process death. A new
+            // connection has no in-memory record of that older request.
+            connectionLostReminderScheduled = false
+            NotificationManager.shared.cancelConnectionLostReminder(deviceProfileID: profileID)
             attemptWatchdogTask?.cancel()
             // A backoff timer from an earlier failure must not fire later and
             // restart this healthy session.
@@ -596,6 +600,7 @@ public final class DeviceConnection: Identifiable {
         let maxSeconds: Int64 = storedMax > 0 ? Int64(storedMax) : 300
         let backoff = Duration.seconds(Self.backoffSeconds(attempt: reconnectAttempt, maxSeconds: maxSeconds))
         let attempt = reconnectAttempt
+        trace("retry=\(attempt) delay=\(backoff)")
         // `.reconnecting` otherwise only exists while a fresh session is
         // actively attempting to connect (a ~15s window at most, per the
         // BLE connect timeout) — the vastly longer wait *between* attempts
@@ -610,7 +615,7 @@ public final class DeviceConnection: Identifiable {
         onConnectionStateChanged?(self, state)
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: backoff)
-            guard let self, !self.userInitiatedDisconnect else { return }
+            guard let self, !Task.isCancelled, self.wantsConnection else { return }
             self.startSession(reconnectingAttempt: attempt)
         }
     }

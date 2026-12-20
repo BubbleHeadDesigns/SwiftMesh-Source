@@ -62,6 +62,7 @@ final class MQTTBridgeService {
     /// Settings screen calls this after Save) — cheap no-op if disabled.
     func applySettingsChanged() {
         loopTask?.cancel()
+        lastError = nil
         announcedDiscoveryProfileIDs.removeAll()
         // Tear down any existing client unconditionally, not just on the
         // disabled path: `ensureConnectedClient()` below returns the
@@ -112,9 +113,11 @@ final class MQTTBridgeService {
             lastError = nil
         } catch {
             guard !Task.isCancelled else { return }
+            let failed = client
             isConnected = false
             client = nil
             lastError = error.userSentence
+            await failed?.disconnect()
         }
     }
 
@@ -136,6 +139,7 @@ final class MQTTBridgeService {
             await newClient.disconnect()
             throw CancellationError()
         }
+        announcedDiscoveryProfileIDs.removeAll()
         client = newClient
         isConnected = true
         return newClient
@@ -148,25 +152,20 @@ final class MQTTBridgeService {
 
         if MQTTSettingsStore.homeAssistantDiscovery, !announcedDiscoveryProfileIDs.contains(profileID) {
             try await publishDiscoveryConfig(profileID: profileID, displayName: connection.displayName, base: base, using: client)
+            try Task.checkCancellation()
             announcedDiscoveryProfileIDs.insert(profileID)
         }
 
-        try await client.publish(topic: "\(base)/status", payload: connection.state == .connected ? "online" : "offline", retain: true)
-
-        if let battery = connection.batteryInfo {
-            try await client.publish(topic: "\(base)/battery_mv", payload: String(battery.level), retain: true)
+        let snapshot = RadioSnapshot(connection)
+        let unread = try modelContext.fetchCount(UnreadCounter.visibleIncoming(profileID: profileID))
+        for (topic, payload) in snapshot.mqttFields(unread: unread) {
+            try Task.checkCancellation()
+            try await client.publish(topic: "\(base)/\(topic)", payload: payload, retain: true)
         }
-
-        let unreadCount = (try? modelContext.fetchCount(
-            FetchDescriptor<PersistedMessage>(predicate: #Predicate<PersistedMessage> {
-                $0.deviceProfileID == profileID && $0.isRead == false && $0.isOutgoing == false && $0.isDeletedLocally == false
-            })
-        )) ?? 0
-        try await client.publish(topic: "\(base)/unread_count", payload: String(unreadCount), retain: true)
     }
 
     /// Home Assistant MQTT Discovery: one retained config topic per entity,
-    /// published once per launch per device. HA picks these up automatically
+    /// published once per broker connection per device. HA picks these up automatically
     /// without any manual `configuration.yaml` sensor entries.
     private func publishDiscoveryConfig(profileID: String, displayName: String, base: String, using client: MQTTClient) async throws {
         let uniqueID = sanitizedTopicSegment(profileID)
@@ -194,6 +193,7 @@ final class MQTTBridgeService {
             stateTopic: "\(base)/status",
             extra: ["payload_on": "online", "payload_off": "offline", "device_class": "connectivity"]
         )
+        try Task.checkCancellation()
         try await client.publish(topic: status.topic, payload: status.json, retain: true)
 
         let battery = try discoveryPayload(
@@ -201,6 +201,7 @@ final class MQTTBridgeService {
             stateTopic: "\(base)/battery_mv",
             extra: ["unit_of_measurement": "mV", "device_class": "voltage", "state_class": "measurement"]
         )
+        try Task.checkCancellation()
         try await client.publish(topic: battery.topic, payload: battery.json, retain: true)
 
         let unread = try discoveryPayload(
@@ -208,6 +209,7 @@ final class MQTTBridgeService {
             stateTopic: "\(base)/unread_count",
             extra: ["state_class": "measurement"]
         )
+        try Task.checkCancellation()
         try await client.publish(topic: unread.topic, payload: unread.json, retain: true)
     }
 
@@ -218,5 +220,38 @@ final class MQTTBridgeService {
         raw.map { character -> Character in
             character.isLetter || character.isNumber ? character : "_"
         }.reduce(into: "") { $0.append($1) }
+    }
+}
+
+/// Shared snapshot for the bridge and the Mac status endpoint. Battery
+/// readings are taken at handshake, not on each 30-second publication.
+struct RadioSnapshot {
+    let connected: Bool
+    let millivolts: Int?
+    let observedAt: Int?
+
+    @MainActor init(_ connection: DeviceConnection) {
+        self.init(connected: connection.state == .connected, level: connection.batteryInfo?.level,
+                  timestamp: connection.batteryObservedAt)
+    }
+
+    init(connected: Bool, level: Int?, timestamp: Date?) {
+        self.connected = connected
+        if connected, let level, level > 0, let timestamp,
+           let seconds = Int(exactly: timestamp.timeIntervalSince1970.rounded(.down)) {
+            millivolts = level
+            observedAt = seconds
+        } else {
+            millivolts = nil
+            observedAt = nil
+        }
+    }
+
+    func mqttFields(unread: Int) -> [(String, String)] {
+        // A zero-byte retained publication removes an old broker value.
+        [("status", connected ? "online" : "offline"),
+         ("battery_mv", millivolts.map(String.init) ?? ""),
+         ("battery_observed_at", observedAt.map(String.init) ?? ""),
+         ("unread_count", String(unread))]
     }
 }

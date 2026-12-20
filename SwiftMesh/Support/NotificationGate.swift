@@ -43,6 +43,7 @@ enum NotificationGate {
     /// code of the incident must be echoed. An ack doesn't name whose
     /// report it answers, so this is matched by codes within one thread.
     static func acknowledgement(_ ack: MECPReport, matches incidentCodes: [String]) -> Bool {
+        guard ack.isResponse, ack.isDrill == incidentCodes.contains(where: MECPCode.isDrill) else { return false }
         let echoed = Set(ack.echoedCodes.map { $0.uppercased() })
         guard !echoed.isEmpty, !incidentCodes.isEmpty else { return false }
         return Set(incidentCodes.map { $0.uppercased() }).isSubset(of: echoed)

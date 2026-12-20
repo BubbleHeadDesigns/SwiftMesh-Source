@@ -48,6 +48,7 @@ final class TAKGatewayService {
     /// Every send goes through this chain, one at a time, so a MECP alert
     /// fired mid-tick can't race the tick into opening a second TAK Server
     /// connection, and `lastError` reflects sends in the order they ran.
+    private var settingsGeneration = 0
     private var sendChain: Task<Void, Never>?
     private var skipServerForRestOfTick = false
 
@@ -66,13 +67,14 @@ final class TAKGatewayService {
 
     /// Call once at launch and again whenever gateway settings change.
     func applySettingsChanged() {
+        settingsGeneration += 1
+        lastError = nil
         loopTask?.cancel()
         loopTask = nil
-        guard isActive else {
-            lastError = nil
+        if !isActive || !TAKGatewaySettingsStore.takServerEnabled {
             Task { [serverConnection] in await serverConnection.disconnect() }
-            return
         }
+        guard isActive else { return }
         loopTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -90,7 +92,9 @@ final class TAKGatewayService {
     private func tick() async {
         for incident in openEmergencyIncidents() {
             guard !Task.isCancelled else { return }
-            await enqueue(alertXML(for: incident)).value
+            guard !incident.isResolved,
+                  let xml = Self.incidentXML(for: incident, in: modelContext) else { continue }
+            await enqueue(xml).value
         }
         guard TAKGatewaySettingsStore.relayPositions else { return }
         // One unreachable-server timeout per tick is enough: once the TAK
@@ -103,7 +107,8 @@ final class TAKGatewayService {
         let callsign = TAKGatewaySettingsStore.ownCallsign
         for connection in hub.connections {
             guard !Task.isCancelled else { return }
-            guard let selfInfo = connection.selfInfo, selfInfo.latitude != 0 || selfInfo.longitude != 0 else { continue }
+            guard connection.state == .connected, let selfInfo = connection.selfInfo,
+                  Self.validPoint(selfInfo.latitude, selfInfo.longitude) else { continue }
             let xml = CoTEvent.positionReport(
                 uid: "SwiftMesh-\(selfInfo.publicKey.hexString)",
                 callsign: "\(callsign) (\(selfInfo.name))",
@@ -122,13 +127,7 @@ final class TAKGatewayService {
             guard let contacts = try? modelContext.fetch(descriptor) else { continue }
             for contact in contacts where contact.hasLocation {
                 guard !Task.isCancelled else { return }
-                // `lastAdvertisement` is the remote node's own clock. A node
-                // with a future clock (common on boards with no RTC, or
-                // deliberate) would otherwise be relayed indefinitely as a
-                // live unit, so it's bounded by when the companion recorded
-                // the contact and by now.
-                let heard = min(contact.lastAdvertisement, contact.lastModified, now)
-                guard heard >= cutoff else { continue }
+                guard let heard = Self.positionTime(for: contact, now: .now) else { continue }
                 let xml = CoTEvent.positionReport(
                     uid: "SwiftMesh-\(contact.publicKeyHex)",
                     callsign: contact.advertisedName,
@@ -148,24 +147,16 @@ final class TAKGatewayService {
     /// MECP report is tracked, rather than waiting for the next tick: an
     /// emergency alert reaching TAK late defeats the point.
     func relayMECPAlert(_ incident: MECPIncident) {
-        guard isActive, Self.isRelayable(incident) else { return }
-        enqueue(alertXML(for: incident))
+        guard isActive, !incident.isResolved,
+              let xml = Self.incidentXML(for: incident, in: modelContext) else { return }
+        enqueue(xml)
     }
 
     /// Pushed by IncidentView when the user taps Resolve.
     func relayMECPResolved(_ incident: MECPIncident) {
-        guard isActive, Self.isRelayable(incident) else { return }
-        let position = uniquePosition(for: incident)
-        enqueue(CoTEvent.emergencyCancel(
-            uid: Self.alertUID(for: incident),
-            callsign: incident.senderDisplayName,
-            latitude: position?.latitude,
-            longitude: position?.longitude
-        ))
-    }
-
-    private static func isRelayable(_ incident: MECPIncident) -> Bool {
-        incident.severity.bypassesMute && !incident.isDrill
+        guard isActive, incident.isResolved,
+              let xml = Self.incidentXML(for: incident, in: modelContext) else { return }
+        enqueue(xml)
     }
 
     private func openEmergencyIncidents() -> [MECPIncident] {
@@ -173,11 +164,21 @@ final class TAKGatewayService {
         let descriptor = FetchDescriptor<MECPIncident>(predicate: #Predicate<MECPIncident> {
             $0.isResolved == false && $0.severityRawValue <= 1 && $0.lastHeardAt >= recent
         })
-        return ((try? modelContext.fetch(descriptor)) ?? []).filter(Self.isRelayable)
+        return (try? modelContext.fetch(descriptor)) ?? []
     }
 
-    private func alertXML(for incident: MECPIncident) -> String {
-        let position = uniquePosition(for: incident)
+    static func incidentXML(for incident: MECPIncident, in modelContext: ModelContext) -> String? {
+        guard incident.severity.bypassesMute, !incident.isDrill,
+              !incident.codes.contains(where: MECPCode.isResponse) else { return nil }
+        let position = uniquePosition(for: incident, in: modelContext)
+        if incident.isResolved {
+            return CoTEvent.emergencyCancel(
+                uid: alertUID(for: incident),
+                callsign: incident.senderDisplayName,
+                latitude: position?.latitude,
+                longitude: position?.longitude
+            )
+        }
         return CoTEvent.emergencyAlert(
             uid: Self.alertUID(for: incident),
             callsign: incident.senderDisplayName,
@@ -199,12 +200,26 @@ final class TAKGatewayService {
         return "SwiftMesh-mecp-" + digest.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
+    private static func validPoint(_ latitude: Double, _ longitude: Double) -> Bool {
+        (-90...90).contains(latitude) && (-180...180).contains(longitude) &&
+            (latitude != 0 || longitude != 0)
+    }
+
+    /// Apply the same clock and privacy checks to periodic markers, alerts and cancels.
+    static func positionTime(for contact: PersistedContact, now: Date) -> Date? {
+        guard !contact.isBlocked, validPoint(contact.latitude, contact.longitude) else { return nil }
+        // A fast remote clock cannot extend the life of an older local observation.
+        let heard = min(contact.lastAdvertisement, contact.lastModified)
+        guard heard <= now, now.timeIntervalSince(heard) < maxPositionAge else { return nil }
+        return heard
+    }
+
     /// The sender's last-known position, only when `senderKey` identifies
     /// exactly one contact. Channel and room reports often carry only a
     /// short key prefix, which can match several nodes; attaching the first
     /// match's location to a 911 alert would send responders to the wrong
     /// place, so an ambiguous prefix is treated as an unknown position.
-    private func uniquePosition(for incident: MECPIncident) -> (latitude: Double, longitude: Double)? {
+    private static func uniquePosition(for incident: MECPIncident, in modelContext: ModelContext) -> (latitude: Double, longitude: Double)? {
         let key = incident.senderKey.lowercased()
         guard !key.isEmpty, key.allSatisfy(\.isHexDigit) else { return nil }
         let profileID = incident.deviceProfileID
@@ -212,7 +227,7 @@ final class TAKGatewayService {
             $0.deviceProfileID == profileID
         })
         let matches = ((try? modelContext.fetch(descriptor)) ?? []).filter { $0.publicKeyHex.lowercased().hasPrefix(key) }
-        guard matches.count == 1, let contact = matches.first, contact.hasLocation else { return nil }
+        guard matches.count == 1, let contact = matches.first, Self.positionTime(for: contact, now: .now) != nil else { return nil }
         return (contact.latitude, contact.longitude)
     }
 
@@ -220,29 +235,36 @@ final class TAKGatewayService {
 
     @discardableResult
     private func enqueue(_ xml: String, isPositionReport: Bool = false) -> Task<Void, Never> {
+        let generation = settingsGeneration
         let previous = sendChain
         let task = Task { [weak self] in
             await previous?.value
-            await self?.deliver(xml, isPositionReport: isPositionReport)
+            await self?.deliver(xml, isPositionReport: isPositionReport, generation: generation)
         }
         sendChain = task
         return task
     }
 
-    private func deliver(_ xml: String, isPositionReport: Bool) async {
+    private func deliver(_ xml: String, isPositionReport: Bool, generation: Int) async {
         // Re-checked at delivery time: a send queued just before the user
         // turned the gateway off used to still go out, and reopen the TAK
         // Server connection after applySettingsChanged() had closed it.
-        guard isActive else { return }
+        guard generation == settingsGeneration, isActive,
+              !isPositionReport || TAKGatewaySettingsStore.relayPositions else { return }
         var errors: [String] = []
-        if TAKGatewaySettingsStore.udpEnabled {
+        if TAKGatewaySettingsStore.udpEnabled && !TAKGatewaySettingsStore.validHost(TAKGatewaySettingsStore.udpHost) {
+            errors.append("Invalid UDP host")
+        } else if TAKGatewaySettingsStore.udpEnabled {
             do {
                 try await udpSender.send(xml, host: TAKGatewaySettingsStore.udpHost, port: UInt16(clamping: TAKGatewaySettingsStore.udpPort))
             } catch {
                 errors.append("UDP: \(error.userMessage)")
             }
         }
-        if TAKGatewaySettingsStore.takServerEnabled, !TAKGatewaySettingsStore.takServerHost.isEmpty,
+        guard generation == settingsGeneration, isActive else { return }
+        if TAKGatewaySettingsStore.takServerEnabled && !TAKGatewaySettingsStore.validHost(TAKGatewaySettingsStore.takServerHost) {
+            errors.append("Invalid TAK Server host")
+        } else if TAKGatewaySettingsStore.takServerEnabled,
            !(isPositionReport && skipServerForRestOfTick) {
             do {
                 try await serverConnection.send(
@@ -256,6 +278,7 @@ final class TAKGatewayService {
                 errors.append("TAK Server: \(error.userMessage)")
             }
         }
+        guard generation == settingsGeneration else { return }
         lastError = errors.isEmpty ? nil : errors.joined(separator: "; ")
     }
 }

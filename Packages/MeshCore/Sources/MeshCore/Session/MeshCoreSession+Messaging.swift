@@ -15,6 +15,44 @@ public enum MessageFetchRetry {
   }
 }
 
+// Owned by the session actor for the whole logical send, including path
+// resets. An ACK may precede the command response that identifies its code.
+struct MessageDelivery {
+  var receipts: [Data: MessageSentInfo] = [:]
+  var matched: MessageSentInfo?
+  var early: [Data]?
+  var waiter: AsyncStream<Void>.Continuation?
+
+  mutating func receive(_ code: Data) {
+    guard matched == nil else { return }
+    if let receipt = receipts[code] {
+      matched = receipt
+      waiter?.finish()
+    } else if early != nil {
+      if early?.count == 100 { early?.removeFirst() }
+      early?.append(code)
+    }
+  }
+
+  mutating func register(_ receipt: MessageSentInfo) {
+    receipts[receipt.expectedAck] = receipt
+    if matched == nil, early?.contains(receipt.expectedAck) == true { matched = receipt }
+    early = nil
+  }
+}
+
+extension MeshCoreSession {
+  func recordMessageAck(_ event: MeshEvent) {
+    guard case let .acknowledgement(code, _) = event else { return }
+    for id in deliveries.keys { deliveries[id]?.receive(code) }
+  }
+
+  private func requireDelivery(_ id: UUID) throws {
+    try Task.checkCancellation()
+    guard deliveries[id] != nil else { throw MeshTransportError.notConnected }
+  }
+}
+
 public extension MeshCoreSession {
   // MARK: - Messaging Commands
 
@@ -94,6 +132,22 @@ public extension MeshCoreSession {
     maxFloodAttempts: Int = 2,
     timeout: TimeInterval? = nil
   ) async throws -> MessageSentInfo? {
+    try await sendWithRouteEvidence(to: destination, text: text, timestamp: timestamp,
+      maxAttempts: maxAttempts, floodAfter: floodAfter, maxFloodAttempts: maxFloodAttempts,
+      timeout: timeout).receipt
+  }
+
+  /// ACKs can arrive late for any attempt. Only attribute a result to
+  /// the initial direct setting if every attempt was direct with no reset.
+  func sendWithRouteEvidence(
+    to destination: Data,
+    text: String,
+    timestamp: Date = Date(),
+    maxAttempts: Int = 3,
+    floodAfter: Int = 2,
+    maxFloodAttempts: Int = 2,
+    timeout: TimeInterval? = nil
+  ) async throws -> (receipt: MessageSentInfo?, directOnly: Bool) {
     guard destination.count >= PacketBuilder.publicKeySize else {
       throw MeshCoreError.invalidInput("Full \(PacketBuilder.publicKeySize)-byte public key required for retry with path reset")
     }
@@ -101,10 +155,15 @@ public extension MeshCoreSession {
     var attempts = 0
     var floodAttempts = 0
     var isFloodMode = false
-    var acceptedAcks: [Data] = []
+    var directOnly = true
+    guard maxAttempts <= 256 else { throw MeshCoreError.invalidInput("Attempt counter exceeds one byte") }
+    let id = try beginDelivery()
+    defer { deliveries.removeValue(forKey: id) }
 
     while attempts < maxAttempts, !isFloodMode || floodAttempts < maxFloodAttempts {
+      try requireDelivery(id)
       if attempts == floodAfter, !isFloodMode {
+        directOnly = false
         logger.info("Resetting path to flood after \(attempts) failed attempts")
         do {
           try await resetPath(publicKey: destination)
@@ -114,54 +173,43 @@ public extension MeshCoreSession {
         }
       }
 
+      try requireDelivery(id)
+      if let receipt = deliveries[id]?.matched { return (receipt, directOnly) }
       if attempts > 0 {
         logger.info("Retry sending message: attempt \(attempts + 1)/\(maxAttempts)")
       }
 
-      // Subscribe before sending so an ACK that arrives while
-      // sendMessage is still returning isn't missed, and accept the ACK of
-      // ANY attempt so far. A late ACK for attempt 0 that lands during
-      // attempt 1's wait means the message was delivered; ignoring it used
-      // to trigger a needless resend, a possible duplicate, and a false
-      // "failed".
-      let (ackSubscriptionID, ackStream) = await dispatcher.subscribeTracked(filter: { event in
-        if case .acknowledgement = event { true } else { false }
-      })
+      deliveries[id]?.early = []
       let sentInfo: MessageSentInfo
       do {
         sentInfo = try await sendMessage(to: destination.prefix(6), text: text, timestamp: timestamp, attempt: UInt8(attempts))
       } catch {
-        await dispatcher.finishSubscription(id: ackSubscriptionID)
+        try requireDelivery(id)
+        if let receipt = deliveries[id]?.matched { return (receipt, false) }
         throw error
       }
-      acceptedAcks.append(sentInfo.expectedAck)
-      let accepted = acceptedAcks
+      try requireDelivery(id)
+      directOnly = directOnly && !isFloodMode && sentInfo.route == 0
+      deliveries[id]?.register(sentInfo)
+      if let receipt = deliveries[id]?.matched { return (receipt, directOnly) }
 
       let ackTimeout = timeout ?? (
         Double(sentInfo.suggestedTimeoutMs) / SessionConfiguration.millisecondsPerSecond
           * SessionConfiguration.retryAckTimeoutMultiplier
       )
-      let acknowledged = await withTaskGroup(of: Bool.self) { group in
-        group.addTask {
-          for await event in ackStream {
-            if case let .acknowledgement(code, _) = event, accepted.contains(code) { return true }
-          }
-          return false
-        }
-        group.addTask { [clock = self.clock] in
-          try? await clock.sleep(for: .seconds(ackTimeout))
-          return false
-        }
-        let result = await group.next() ?? false
-        group.cancelAll()
-        await self.dispatcher.finishSubscription(id: ackSubscriptionID)
-        return result
+      // Each attempt owns only its timer. Completing a wait must not
+      // unregister earlier receipts while the next command is in flight.
+      let (stream, waiter) = AsyncStream<Void>.makeStream()
+      deliveries[id]?.waiter = waiter
+      let timer = Task { [clock] in
+        try? await clock.sleep(for: .seconds(ackTimeout))
+        waiter.finish()
       }
-
-      if acknowledged {
-        logger.info("Message acknowledged on attempt \(attempts + 1)")
-        return sentInfo
-      }
+      for await _ in stream {}
+      timer.cancel()
+      try requireDelivery(id)
+      deliveries[id]?.waiter = nil
+      if let receipt = deliveries[id]?.matched { return (receipt, directOnly) }
 
       attempts += 1
       if isFloodMode {
@@ -170,7 +218,7 @@ public extension MeshCoreSession {
     }
 
     logger.warning("Message delivery failed after \(attempts) attempts")
-    return nil
+    return (nil, directOnly && attempts > 0)
   }
 
   /// Sends an advertisement broadcast.
@@ -630,5 +678,17 @@ public extension MeshCoreSession {
       },
       errorMatcher: Self.deviceErrorMatcher
     )
+  }
+}
+
+extension MeshCoreSession {
+  /// A zero-hop raw frame is observable by nearby listeners. OK confirms local submission only.
+  public func sendZeroHopRaw(_ payload: Data, expectedIdentity: Data) async throws {
+    guard (4...PacketBuilder.rawDataMaxPayloadBytes).contains(payload.count),
+          expectedIdentity.count == 32, currentSelfInfo?.publicKey == expectedIdentity else {
+      throw MeshCoreError.invalidInput("Invalid raw frame or changed radio identity")
+    }
+    try Task.checkCancellation()
+    try await sendSimpleCommand(PacketBuilder.sendRawData(path: Data(), payload: payload))
   }
 }

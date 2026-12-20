@@ -50,6 +50,25 @@ private enum SettingsGroup: String, CaseIterable, Identifiable {
         case .securityAndAbout: "About"
         }
     }
+
+    /// Mac Settings tabs have room for the full name.
+    var macTitle: LocalizedStringKey {
+        switch self {
+        case .general: "General"
+        case .data: "Data"
+        case .integrations: "Integrations"
+        case .securityAndAbout: "Security & About"
+        }
+    }
+
+    var macSymbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .data: "externaldrive"
+        case .integrations: "puzzlepiece.extension"
+        case .securityAndAbout: "lock.shield"
+        }
+    }
 }
 
 /// One searchable setting. Kept beside the views it describes; when a setting
@@ -80,6 +99,7 @@ private struct SettingsSearchEntry: Identifiable {
         .init(title: "Dashboard Background", section: "Appearance", group: .general, keywords: "wallpaper photo gradient color colour"),
         .init(title: "Accent Color", section: "Appearance", group: .general, keywords: "colour tint"),
         .init(title: "Message Notifications", section: "Notifications & Feedback", group: .general, keywords: "alerts"),
+        .init(title: "Message Automations", section: "Notifications & Feedback", group: .general, keywords: "trigger rule shortcut alert node posts when"),
         .init(title: "Haptics & Sounds", section: "Notifications & Feedback", group: .general, keywords: "vibration vibrate sound"),
         .init(title: "Max reconnect interval", section: "Notifications & Feedback", group: .general, keywords: "bluetooth connection retry backoff"),
         .init(title: "Always Auto-Scroll to New Messages", section: "Chats", group: .general, keywords: "scroll"),
@@ -96,6 +116,7 @@ private struct SettingsSearchEntry: Identifiable {
         .init(title: "Home Screen Widget", section: "Widgets & Live Status", group: .general, keywords: "widget"),
         .init(title: "Live Activities", section: "Widgets & Live Status", group: .general, keywords: "lock screen"),
         .init(title: "Dynamic Island", section: "Widgets & Live Status", group: .general, keywords: "live activity"),
+        .init(title: "Manage Storage", section: "Storage & Log Retention", group: .data, keywords: "messages cleanup images attachments usage"),
         .init(title: "Max local log file size", section: "Storage & Log Retention", group: .data, keywords: "storage logs"),
         .init(title: "Clear Stored Logs", section: "Storage & Log Retention", group: .data, keywords: "delete logs"),
         .init(title: "Export App Backup", section: "Data Management", group: .data, keywords: "backup save"),
@@ -155,6 +176,7 @@ struct AppSettingsView: View {
     @AppStorage(QuickReplyOptions.includeHopsKey) private var quickReplyIncludeHops = true
     @AppStorage(QuickReplyOptions.includeTimeKey) private var quickReplyIncludeTime = true
     @AppStorage(QuickReplyOptions.locationLabelKey) private var quickReplyLocationLabel = ""
+    @AppStorage("mqttStrictWSFrames") private var strictWebSocketFrames = false
     @AppStorage("observedRepeaterIDByteCount") private var observedRepeaterIDByteCount = 2
     @AppStorage("mapPrefersOfflineOnLaunch") private var mapPrefersOfflineOnLaunch = true
     @AppStorage("showMECPButtonInChat") private var showMECPButtonInChat = false
@@ -169,6 +191,11 @@ struct AppSettingsView: View {
     @State private var showingClearLogsConfirmation = false
     @State private var meshAnalysis: MeshLogAnalysis?
     @State private var isAnalyzingMeshLogs = false
+    @State private var showingStorage = false
+    @State private var exportAfterStorage = false
+    @State private var promptingForBackupPassword = false
+    @State private var encryptedImport: Data?
+    @State private var completedBackup: Data?
     @State private var backupDocument = SwiftMeshBackupDocument()
     @State private var showingBackupExporter = false
     @State private var showingBackupImporter = false
@@ -213,6 +240,7 @@ struct AppSettingsView: View {
     @State private var takGatewayServerPort = String(TAKGatewaySettingsStore.takServerPort)
     @State private var takGatewayServerUseTLS = TAKGatewaySettingsStore.takServerUseTLS
     #if os(macOS)
+    @AppStorage(LocalAPIServer.metricsPreference) private var shareTelemetryMetrics = false
     @State private var localAPIEnabled = LocalAPISettingsStore.isEnabled
     @State private var localAPIPort = String(LocalAPISettingsStore.port)
     @State private var localAPIAllowLAN = LocalAPISettingsStore.allowLANAccess
@@ -227,16 +255,37 @@ struct AppSettingsView: View {
             // Settings presents as a sheet, which covers RootView's toast
             // overlay — render toasts on this surface too.
             .actionToastSurface()
-            #if os(macOS)
-            .frame(minWidth: 420, minHeight: 420)
-            #endif
     }
 
+    @ViewBuilder
     private var settingsNavigation: some View {
+        #if os(macOS)
+        macSettingsTabs
+        #else
         NavigationStack {
             settingsList
         }
+        #endif
     }
+
+    #if os(macOS)
+    /// The Mac Settings window (SwiftMesh > Settings…, ⌘,): one toolbar tab
+    /// per group, like other Mac apps, instead of the iPhone sheet's
+    /// segmented control and Done button.
+    private var macSettingsTabs: some View {
+        TabView(selection: $group) {
+            ForEach(SettingsGroup.allCases) { tabGroup in
+                NavigationStack {
+                    Form { groupSections(tabGroup) }
+                        .formStyle(.grouped)
+                }
+                .tabItem { Label(tabGroup.macTitle, systemImage: tabGroup.macSymbol) }
+                .tag(tabGroup)
+            }
+        }
+        .frame(minWidth: 620, idealWidth: 680, minHeight: 560, idealHeight: 680)
+    }
+    #endif
 
     private var settingsList: some View {
         List {
@@ -266,6 +315,7 @@ struct AppSettingsView: View {
                 Text("This removes retained companion-node and repeater history from this device. The currently visible logs will be cleared too.")
             }
             .confirmationDialog("Replace app data?", isPresented: $showingRestoreConfirmation, titleVisibility: .visible) {
+                Button("Cancel", role: .cancel) { pendingRestoreData = nil }
                 Button("Replace with Backup", role: .destructive, action: restoreBackup)
             } message: {
                 Text("\(restoreSummary) This replaces the current SwiftMesh app data on this device. Connected radios will not be changed until you reopen the app.")
@@ -279,11 +329,19 @@ struct AppSettingsView: View {
 
     private var settingsWithBackupTransfer: some View {
         settingsWithDialogs
+            .sheet(isPresented: $promptingForBackupPassword, onDismiss: finishBackupPassword) {
+                BackupPasswordSheet(encryptedFile: encryptedImport) { data in
+                    if encryptedImport != nil {
+                        restoreSummary = try AppBackupService.summary(for: data)
+                    }
+                    completedBackup = data
+                }
+            }
             .fileExporter(
                 isPresented: $showingBackupExporter,
                 document: backupDocument,
                 contentType: .swiftMeshBackup,
-                defaultFilename: "SwiftMesh Backup \(Date.now.formatted(.iso8601.year().month().day()))",
+                defaultFilename: "SwiftMesh Backup \(Date.now.formatted(Date.ISO8601FormatStyle(timeZone: .current).year().month().day()))",
                 onCompletion: handleBackupExport
             )
             .fileImporter(
@@ -362,11 +420,26 @@ struct AppSettingsView: View {
         actionToast.show("Stored logs cleared")
     }
 
+    private func finishBackupPassword() {
+        defer {
+            encryptedImport = nil
+            completedBackup = nil
+        }
+        guard let completedBackup else { return }
+        if encryptedImport != nil {
+            pendingRestoreData = completedBackup
+            showingRestoreConfirmation = true
+        } else {
+            backupDocument = SwiftMeshBackupDocument(data: completedBackup)
+            showingBackupExporter = true
+        }
+    }
+
     private func restoreBackup() {
         guard let pendingRestoreData else { return }
+        defer { self.pendingRestoreData = nil }
         do {
             try AppBackupService.restore(pendingRestoreData, into: modelContext)
-            self.pendingRestoreData = nil
             actionToast.show("App backup restored. Reopen the app to reconnect restored devices.")
         } catch {
             actionToast.show("Could not restore backup: \(error.localizedDescription)")
@@ -388,6 +461,11 @@ struct AppSettingsView: View {
             let accessing = url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
             let data = try Data(contentsOf: url)
+            if BackupEnvelope.isEncrypted(data) {
+                encryptedImport = data
+                promptingForBackupPassword = true
+                return
+            }
             restoreSummary = try AppBackupService.summary(for: data)
             pendingRestoreData = data
             showingRestoreConfirmation = true
@@ -502,7 +580,14 @@ struct AppSettingsView: View {
 
     private var acknowledgementsSection: some View {
         Section("About", symbol: "info.circle.fill", tint: .gray) {
-            NavigationLink {
+            #if DEBUG
+            SettingsDestinationLink {
+                SimulatedMeshView()
+            } label: {
+                SettingsRowLabel("Simulated Mesh", symbol: "testtube.2", tint: .indigo)
+            }
+            #endif
+            SettingsDestinationLink {
                 UserGuideView()
             } label: {
                 SettingsRowLabel("User Guide", symbol: "book.fill", tint: .orange)
@@ -520,7 +605,7 @@ struct AppSettingsView: View {
             Text(Self.acknowledgementText)
                 .font(.caption)
                 .foregroundStyle(.secondary)
-            NavigationLink {
+            SettingsDestinationLink {
                 OpenSourceLicensesView()
             } label: {
                 SettingsRowLabel("Open Source Licenses", symbol: "doc.text.fill", tint: .gray)
@@ -543,6 +628,11 @@ struct AppSettingsView: View {
     // group is one segment of the control pinned above the list.
     @ViewBuilder
     private var selectedGroupSections: some View {
+        groupSections(group)
+    }
+
+    @ViewBuilder
+    private func groupSections(_ group: SettingsGroup) -> some View {
         switch group {
         case .general:
             appearanceSection
@@ -623,9 +713,9 @@ struct AppSettingsView: View {
                         .tag(option.id)
                 }
             }
-            NavigationLink { TabOrderSettingsView() } label: { SettingsRowLabel("Tab Order", symbol: "arrow.up.arrow.down", tint: .blue) }
-            NavigationLink { NodeColorsView() } label: { SettingsRowLabel("Node Colors", symbol: "paintpalette.fill", tint: .orange) }
-            NavigationLink { DashboardBackgroundSettingsView() } label: { SettingsRowLabel("Dashboard Background", symbol: "photo.fill", tint: .teal) }
+            SettingsDestinationLink { TabOrderSettingsView() } label: { SettingsRowLabel("Tab Order", symbol: "arrow.up.arrow.down", tint: .blue) }
+            SettingsDestinationLink { NodeColorsView() } label: { SettingsRowLabel("Node Colors", symbol: "paintpalette.fill", tint: .orange) }
+            SettingsDestinationLink { DashboardBackgroundSettingsView() } label: { SettingsRowLabel("Dashboard Background", symbol: "photo.fill", tint: .teal) }
         }
     }
 
@@ -634,6 +724,7 @@ struct AppSettingsView: View {
             Toggle("Message Notifications", isOn: $notificationsEnabled)
             Text("Per-channel and per-contact muting is still available from Chats even when this is on.")
                 .font(.caption).foregroundStyle(.secondary)
+            SettingsDestinationLink { MessageAutomationsView() } label: { SettingsRowLabel("Message Automations", symbol: "bolt.badge.clock.fill", tint: .orange) }
             Toggle("Haptics & Sounds", isOn: $hapticsEnabled)
             Picker("Max reconnect interval", selection: $maxReconnectIntervalSeconds) {
                 Text("1 minute").tag(60)
@@ -667,9 +758,9 @@ struct AppSettingsView: View {
             }
             Text("Shows known repeater IDs beside echoed channel messages. Four-byte IDs are available for clearer identification when the repeater is already known locally.")
                 .font(.caption).foregroundStyle(.secondary)
-            NavigationLink { ChannelSenderFiltersView() } label: { SettingsRowLabel("Channel Sender Rules", symbol: "person.fill.questionmark", tint: .indigo) }
-            NavigationLink { KeywordFiltersView() } label: { SettingsRowLabel("Keyword Filters", symbol: "line.3.horizontal.decrease", tint: .purple) }
-            NavigationLink { LinkSafetyView() } label: { SettingsRowLabel("Link Safety", symbol: "link", tint: .red) }
+            SettingsDestinationLink { ChannelSenderFiltersView() } label: { SettingsRowLabel("Channel Sender Rules", symbol: "person.fill.questionmark", tint: .indigo) }
+            SettingsDestinationLink { KeywordFiltersView() } label: { SettingsRowLabel("Keyword Filters", symbol: "line.3.horizontal.decrease", tint: .purple) }
+            SettingsDestinationLink { LinkSafetyView() } label: { SettingsRowLabel("Link Safety", symbol: "link", tint: .red) }
         }
         Section {
             Toggle("Location", isOn: $quickReplyIncludeLocation)
@@ -735,6 +826,30 @@ struct AppSettingsView: View {
 
     private var logRetentionSection: some View {
         Section("Storage & Log Retention", symbol: "internaldrive.fill", tint: .gray) {
+            Button { showingStorage = true } label: {
+                SettingsRowLabel("Manage Storage", symbol: "internaldrive", tint: .gray)
+            }
+            .sheet(isPresented: $showingStorage, onDismiss: {
+                if exportAfterStorage {
+                    exportAfterStorage = false
+                    promptingForBackupPassword = true
+                }
+            }) {
+                NavigationStack {
+                    StorageManagementView {
+                        exportAfterStorage = true
+                        showingStorage = false
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingStorage = false }
+                        }
+                    }
+                }
+                #if os(macOS)
+                .frame(minWidth: 560, idealWidth: 620, minHeight: 520, idealHeight: 620)
+                #endif
+            }
             Picker("Max local log file size", selection: $meshLogMaxSizeMB) {
                 ForEach(MeshLogStorage.allowedMaxFileSizesMB, id: \.self) { mb in
                     Text("\(mb) MB").tag(mb)
@@ -751,16 +866,9 @@ struct AppSettingsView: View {
 
     private var backupSection: some View {
         Section("Data Management", symbol: "externaldrive.fill", tint: .gray) {
-            Button("Export App Backup") {
-                do {
-                    backupDocument = try AppBackupService.makeDocument(from: modelContext)
-                    showingBackupExporter = true
-                } catch {
-                    actionToast.show("Could not create backup: \(error.localizedDescription)")
-                }
-            }
+            Button("Export App Backup") { promptingForBackupPassword = true }
             Button("Restore App Backup", role: .destructive) { showingBackupImporter = true }
-            Text("Backups include remembered devices, contacts, channels (including their shared channel keys, unencrypted), local message history, reactions, and app preferences — treat the file as sensitive. The node's own identity key, repeater admin passwords, and device firmware settings are not included.")
+            Text("New backups require a password and include devices, contacts, channel keys, messages, reactions and preferences. Older unencrypted backups can still be restored. Keep them private. The node's own identity key, repeater admin passwords, and device firmware settings are not included.")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -822,7 +930,7 @@ struct AppSettingsView: View {
                 }
             }
             .disabled(isAnalyzingMeshLogs || !siriAnalysisEnabled)
-            NavigationLink("Mesh Analyzer Chat") {
+            SettingsDestinationLink("Mesh Analyzer Chat") {
                 MeshAnalyzerChatView()
             }
             .disabled(!siriAnalysisEnabled)
@@ -850,7 +958,7 @@ struct AppSettingsView: View {
             ))
             Text("Turns off Siri mesh analysis, Mesh Analyzer, and Catch Me Up together — the same switch as \"Enable Siri and on-device analysis\" in Mesh Analysis, just inverted here for visibility.")
                 .font(.caption).foregroundStyle(.secondary)
-            NavigationLink { SavedRepeaterPasswordsView() } label: { SettingsRowLabel("Saved Repeater & Room Passwords", symbol: "key.fill", tint: .gray) }
+            SettingsDestinationLink { SavedRepeaterPasswordsView() } label: { SettingsRowLabel("Saved Repeater & Room Passwords", symbol: "key.fill", tint: .gray) }
         }
     }
 
@@ -897,6 +1005,12 @@ struct AppSettingsView: View {
                     .textInputAutocapitalization(.never)
                     #endif
                 Toggle("Home Assistant Discovery", isOn: $mqttHomeAssistantDiscovery)
+
+                Toggle("Strict WebSocket Frames (binary only)", isOn: $strictWebSocketFrames)
+                Text("On the next connection, reject text frames from the broker. Enable only for brokers that send binary frames.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
                 Button("Save MQTT Settings", action: saveMQTTSettings)
                 if let lastError = MQTTBridgeService.shared?.lastError {
                     Text(lastError).font(.caption).foregroundStyle(Color.accessibleError)
@@ -991,6 +1105,9 @@ struct AppSettingsView: View {
                         ProgressView().controlSize(.small)
                     }
                 }
+                // Without a style, a tap anywhere in this Form row ran both
+                // buttons: Save also tested the connection.
+                .buttonStyle(.borderless)
                 if let meshCoreBrokerTestError {
                     Text(meshCoreBrokerTestError).font(.caption).foregroundStyle(Color.accessibleError)
                 } else if meshCoreBrokerTestSucceeded {
@@ -1115,6 +1232,9 @@ struct AppSettingsView: View {
                 .onChange(of: localAPIEnabled) { _, _ in saveLocalAPISettings() }
             if localAPIEnabled {
                 TextField("Port", text: $localAPIPort)
+                Toggle("Share Telemetry Metrics", isOn: $shareTelemetryMetrics)
+                Text("Authorized API clients can request a radio’s 24-hour sample count and latest sample age. No sensor values or node identifiers are included.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Toggle("Allow access from other devices on the network", isOn: $localAPIAllowLAN)
                     .onChange(of: localAPIAllowLAN) { _, _ in saveLocalAPISettings() }
                 LabeledContent("Bearer Token") {
@@ -1130,7 +1250,15 @@ struct AppSettingsView: View {
                 if let lastError = LocalAPIServer.shared?.lastError {
                     Text(lastError).font(.caption).foregroundStyle(Color.accessibleError)
                 } else if LocalAPIServer.shared?.isRunning == true {
-                    Text("Listening on port \(LocalAPISettingsStore.port)").font(.caption).foregroundStyle(Color.accessibleSuccess)
+                    // String(_:) so the port isn't number-formatted ("8,787").
+                    let port = String(LocalAPISettingsStore.port)
+                    Text("Listening on port \(port)").font(.caption).foregroundStyle(Color.accessibleSuccess)
+                    if let url = URL(string: "http://localhost:\(port)/") {
+                        LabeledContent("Address") {
+                            Link(url.absoluteString, destination: url)
+                                .textSelection(.enabled)
+                        }
+                    }
                 }
             }
             Text("A local HTTP API for scripts and automation tools: GET /status, GET /contacts?device=<id>, POST /message. Every request needs \"Authorization: Bearer <token>\" above. By default only this Mac can reach it (localhost). Turning on network access exposes it to every device on your network over plain HTTP — the token is the only protection, so keep it private and only do that on a trusted network.")
@@ -1163,6 +1291,7 @@ struct AppSettingsView: View {
         MQTTSettingsStore.topicPrefix = mqttTopicPrefix.trimmingCharacters(in: .whitespaces)
         MQTTSettingsStore.homeAssistantDiscovery = mqttHomeAssistantDiscovery
         MQTTBridgeService.shared?.applySettingsChanged()
+        // Note: strict WS frames is read at connect-time from UserDefaults ("mqttStrictWSFrames").
         actionToast.show(mqttEnabled ? "MQTT settings saved — connecting…" : "MQTT publishing disabled")
     }
 
@@ -1181,22 +1310,36 @@ struct AppSettingsView: View {
     }
 
     private func saveTAKGatewaySettings() {
+        guard takGatewayEnabled else {
+            TAKGatewaySettingsStore.isEnabled = false
+            TAKGatewayService.shared?.applySettingsChanged()
+            actionToast.show("TAK Gateway disabled")
+            return
+        }
+        let udp = takGatewayUDPHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let server = takGatewayServerHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (udp.isEmpty || TAKGatewaySettingsStore.validHost(udp)),
+              (server.isEmpty ? !takGatewayServerEnabled : TAKGatewaySettingsStore.validHost(server)) else {
+            takGatewayEnabled = TAKGatewaySettingsStore.isEnabled
+            actionToast.show("Enter a host name or IP address without a URL or credentials.")
+            return
+        }
         TAKGatewaySettingsStore.isEnabled = takGatewayEnabled
         TAKGatewaySettingsStore.ownCallsign = takGatewayOwnCallsign.trimmingCharacters(in: .whitespaces)
         TAKGatewaySettingsStore.relayPositions = takGatewayRelayPositions
         TAKGatewaySettingsStore.udpEnabled = takGatewayUDPEnabled
-        TAKGatewaySettingsStore.udpHost = takGatewayUDPHost.trimmingCharacters(in: .whitespaces)
+        TAKGatewaySettingsStore.udpHost = udp
         let requestedUDPPort = Int(takGatewayUDPPort) ?? 6969
         TAKGatewaySettingsStore.udpPort = (1...65535).contains(requestedUDPPort) ? requestedUDPPort : 6969
         takGatewayUDPPort = String(TAKGatewaySettingsStore.udpPort)
         TAKGatewaySettingsStore.takServerEnabled = takGatewayServerEnabled
-        TAKGatewaySettingsStore.takServerHost = takGatewayServerHost.trimmingCharacters(in: .whitespaces)
+        TAKGatewaySettingsStore.takServerHost = server
         let requestedServerPort = Int(takGatewayServerPort) ?? 8087
         TAKGatewaySettingsStore.takServerPort = (1...65535).contains(requestedServerPort) ? requestedServerPort : 8087
         takGatewayServerPort = String(TAKGatewaySettingsStore.takServerPort)
         TAKGatewaySettingsStore.takServerUseTLS = takGatewayServerUseTLS
         TAKGatewayService.shared?.applySettingsChanged()
-        actionToast.show(takGatewayEnabled ? "TAK Gateway settings saved" : "TAK Gateway disabled")
+        actionToast.show("TAK Gateway settings saved")
     }
 
     private func testMeshCoreBrokerConnection() {

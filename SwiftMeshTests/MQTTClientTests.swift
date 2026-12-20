@@ -130,3 +130,29 @@ struct MQTTClientTests {
         #expect(packet.count == 2 + expectedTopicField.count + 4)
     }
 }
+
+extension MQTTClientTests {
+    @Test func retainedBatteryIsClearedWithoutAConnectedReading() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        for snapshot in [RadioSnapshot(connected: false, level: 3920, timestamp: now),
+                         RadioSnapshot(connected: true, level: nil, timestamp: nil),
+                         RadioSnapshot(connected: true, level: 0, timestamp: now),
+                         RadioSnapshot(connected: true, level: 3920, timestamp: nil)] {
+            let fields = Dictionary(uniqueKeysWithValues: snapshot.mqttFields(unread: 3))
+            #expect(fields["battery_mv"] == "")
+            #expect(fields["battery_observed_at"] == "")
+            #expect(fields["status"] == (snapshot.connected ? "online" : "offline"))
+            #expect(fields["unread_count"] == "3")
+        }
+    }
+
+    @Test func publishingDoesNotChangeObservationTime() {
+        let snapshot = RadioSnapshot(connected: true, level: 3920, timestamp: Date(timeIntervalSince1970: 1_800_000_000.7))
+        for unread in [8, 0] {
+            let fields = Dictionary(uniqueKeysWithValues: snapshot.mqttFields(unread: unread))
+            #expect(fields["battery_mv"] == "3920")
+            #expect(fields["battery_observed_at"] == "1800000000")
+            #expect(fields["unread_count"] == String(unread))
+        }
+    }
+}

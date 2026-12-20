@@ -75,3 +75,24 @@ struct MGRSFormatterTests {
         #expect(MGRSFormatter.coordinateString(for: CLLocationCoordinate2D(latitude: 85, longitude: 0)) == nil)
     }
 }
+
+extension GPXWaypointParserTests {
+    @Test func roundTripEscapingAndDecimalCoordinates() throws {
+        let when = Date(timeIntervalSince1970: 1_700_000_000.125)
+        let doc = GPXWriter.document(waypoints: [
+            GPXWaypoint(name: "A & <B>\u{0}🌲", type: "A&B", latitude: 1e-7, longitude: 180),
+            GPXWaypoint(name: "Bad", type: "Test", latitude: 99, longitude: 0)
+        ], track: [GPXTrackPoint(latitude: 2, longitude: -1e-7, recordedAt: when)])
+        #expect(doc.contains("0.000000100"))
+        let restored = try GPXWaypointParser.parseDocument(Data(doc.utf8))
+        #expect(restored.waypoints.count == 1)
+        #expect(restored.waypoints.first?.name == "A & <B>🌲")
+        #expect(restored.waypoints.first?.longitude == -180)
+        #expect(restored.trackPoints.first?.recordedAt == when)
+    }
+
+    @Test func prefixNamespace() throws {
+        let xml = #"<p:gpx xmlns:p="http://www.topografix.com/GPX/1/1"><p:wpt lat="1" lon="2"><p:name>Test</p:name></p:wpt></p:gpx>"#
+        #expect(try GPXWaypointParser.parse(Data(xml.utf8)).first?.name == "Test")
+    }
+}

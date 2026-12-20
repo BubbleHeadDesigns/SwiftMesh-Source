@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Modified 2026-12-20 by BubbleHead Designs for source distribution (support empty signing settings).
 """Prepare an independent XcodeGen source tree. Never writes into the input tree."""
 import argparse
 from pathlib import Path
@@ -21,9 +22,13 @@ if args.team and not re.fullmatch(r"[A-Z0-9]{10}", args.team):
     parser.error("invalid team ID")
 spec = (src / "project.yml").read_text()
 if spec.count('DEVELOPMENT_TEAM: ""') != 5 or "bundleIdPrefix: dev.swiftmesh" not in spec:
-    parser.error("expected the historical build 31 project specification")
-root_files = ("LICENSE", "project.yml", ".gitignore", "README.md", "SETUP.md",
-              "RELEASE_PROVENANCE.md", "THIRD_PARTY_NOTICES.md", "SECURITY.md")
+    parser.error("expected the revision 3 build 40 project specification")
+root_files = (
+    "LICENSE", "project.yml", ".gitignore", "ARCHITECTURE.md", "BUILDING.md",
+    "CHANGELOG.md", "CONTRIBUTING.md", "PRIVACY.md", "README.md",
+    "RELEASE_PROVENANCE.md", "SECURITY.md", "TESTING.md",
+    "THIRD_PARTY_NOTICES.md", "TRADEMARKS.md",
+)
 for name in root_files:
     if not (src / name).is_file():
         parser.error(f"missing distribution file {name}")

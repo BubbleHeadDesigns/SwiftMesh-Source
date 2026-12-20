@@ -4,6 +4,7 @@
 //
 
 import Testing
+import Foundation
 @testable import SwiftMesh
 
 @Suite("MECPReport")
@@ -108,5 +109,27 @@ struct MECPReportTests {
     func nonChannelDoesNotStripPrefix() {
         #expect(MECPReport.parse(messageText: "fwd: MECP/0/M01", isChannel: false) == nil)
         #expect(MECPReport.parse(messageText: "MECP/0/M01", isChannel: false)?.severity == .mayday)
+    }
+}
+
+extension MECPReportTests {
+    @Test("Watch background handoff excludes reports, drills and replies but allows chat")
+    func watchQueue() {
+        for text in ["MECP/0/M01", " MECP/1/D01 M07 ", "MECP/2/R01 M01", "MECP/0/B03"] {
+            #expect(!MECPReport.canQueueFromWatch(text))
+        }
+        #expect(MECPReport.canQueueFromWatch("Meet at the office"))
+    }
+
+    @Test("Watch SOS only includes recent accurate fixes")
+    func watchLocation() {
+        let now = Date.now
+        #expect(MECPReport.usableWatchFix(timestamp: now.addingTimeInterval(-60), accuracy: 100, now: now))
+        for offset in [-61.0, 1.0] {
+            #expect(!MECPReport.usableWatchFix(timestamp: now.addingTimeInterval(offset), accuracy: 1, now: now))
+        }
+        for accuracy in [-1.0, 101, .nan, .infinity] {
+            #expect(!MECPReport.usableWatchFix(timestamp: now, accuracy: accuracy, now: now))
+        }
     }
 }

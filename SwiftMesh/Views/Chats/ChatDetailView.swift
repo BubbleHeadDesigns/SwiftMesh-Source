@@ -16,7 +16,367 @@ import AppKit
 
 private let chatKeyboardLogger = Logger(subsystem: "dev.swiftmesh.mesh", category: "ChatKeyboard")
 
+/// One immutable opening decision per visit, in visible transcript order.
+/// An empty query is still loading and must not consume the initial jump.
+struct TranscriptOpening {
+    enum Target: Equatable {
+        case search(UUID), unread(UUID), latest(UUID)
+    }
+
+    let target: Target
+    let unreadIDs: Set<UUID>
+
+    @MainActor init?(_ messages: [PersistedMessage], searchID: UUID?) {
+        guard let last = messages.last else { return nil }
+        let unread = messages.compactMap { !$0.isOutgoing && !$0.isRead ? $0.id : nil }
+        unreadIDs = Set(unread)
+        if let searchID, messages.contains(where: { $0.id == searchID }) {
+            target = .search(searchID)
+        } else if let first = unread.first {
+            target = .unread(first)
+        } else {
+            target = .latest(last.id)
+        }
+    }
+
+    var dividerID: UUID? {
+        if case let .unread(id) = target { return id }
+        return nil
+    }
+}
+
+extension Notification.Name {
+    static let swiftMeshReadThroughEnd = Notification.Name("swiftMeshReadThroughEnd")
+}
+
+/// Visibility changes during a scroll should not rebuild the transcript.
+/// Keep weak references to the qualifying rows. Flushing a small batch
+/// should not materialize every message in a long SwiftData query.
+@MainActor
+final class TranscriptReadProgress {
+    private struct Entry {
+        weak var message: PersistedMessage?
+    }
+    private var pending: [UUID: Entry] = [:]
+
+    nonisolated static func isVisible(row: CGRect, viewport: CGRect) -> Bool {
+        guard row.height > 0, viewport.height > 0 else { return false }
+        // A long bubble can be several times taller than the scroll view.
+        let required = min(row.height, viewport.height) * 0.2
+        return row.intersection(viewport).height >= required
+    }
+
+    private var jumpTarget: (id: UUID, deadline: ContinuousClock.Instant)?
+    private var markerVisible = false
+
+    func requestLatest(_ rows: [PersistedMessage], now: ContinuousClock.Instant = .now) {
+        // Allow the scroll retry and subsequent layout, but never carry an
+        // abandoned jump into an unrelated, much later geometry change.
+        jumpTarget = rows.last.map { ($0.id, now.advanced(by: .seconds(2))) }
+        reconciledEnd = false
+    }
+
+    func resetGesture() {
+        jumpTarget = nil
+        markerVisible = false
+        userScrolling = false
+        reconciledEnd = false
+    }
+
+    /// The end marker is inside the stack padding. It can be fully visible
+    /// before an inset-adjusted offset reaches the last two points.
+    func markerChanged(_ visible: Bool, rows: [PersistedMessage], active: Bool, fullTranscript: Bool) -> Bool {
+        markerVisible = visible
+        guard visible else { return false }
+        return captureDuringScroll(rows, active: active, fullTranscript: fullTranscript)
+    }
+
+    private var userScrolling = false
+    private var reconciledEnd = false
+
+    // The jump button's 150-point threshold can still hide whole bubbles.
+    // While dragging or coasting, crossing the end includes a rubber-band bounce.
+    nonisolated static func reachedEnd(_ geometry: ScrollGeometry) -> Bool {
+        geometry.containerSize.height > 0 && geometry.contentSize.height > 0 &&
+        geometry.contentSize.height + geometry.contentInsets.bottom - geometry.bounds.maxY <= 2
+    }
+
+    func captureDuringScroll(_ rows: [PersistedMessage], active: Bool, fullTranscript: Bool) -> Bool {
+        let requested = jumpTarget
+        jumpTarget = nil
+        if !userScrolling {
+            guard let requested, requested.deadline > .now, rows.last?.id == requested.id else { return false }
+        }
+        return captureEndRows(rows, active: active, fullTranscript: fullTranscript)
+    }
+
+    private func captureEndRows(_ rows: [PersistedMessage], active: Bool, fullTranscript: Bool) -> Bool {
+        guard active, fullTranscript else { return false }
+        // Geometry, deceleration and idle can all report the same crossing.
+        // Later arrivals need their own visibility check or a new gesture.
+        if reconciledEnd { return !pending.isEmpty }
+        reconciledEnd = true
+        for row in rows where !row.isKeywordFiltered && !row.isRead {
+            _ = capture(row, positioned: true, active: true)
+        }
+        // A visibility timer may already have queued every remaining row.
+        return !pending.isEmpty
+    }
+
+    func captureAtEnd(_ rows: [PersistedMessage], from old: ScrollPhase, to phase: ScrollPhase,
+                      geometry: ScrollGeometry, active: Bool, fullTranscript: Bool) -> Bool {
+        if phase == .tracking || phase == .interacting {
+            reconciledEnd = false
+            jumpTarget = nil
+        }
+        userScrolling = phase == .interacting || phase == .decelerating
+        defer { if !userScrolling { reconciledEnd = false } }
+        if phase == .idle, let target = jumpTarget {
+            guard active, fullTranscript, rows.last?.id == target.id, target.deadline > .now else {
+                jumpTarget = nil
+                return false
+            }
+            // A first animation can finish short of the bottom. Keep the
+            // request until the marker or geometry confirms arrival.
+            guard markerVisible || Self.reachedEnd(geometry) else { return false }
+            return captureDuringScroll(rows, active: active, fullTranscript: fullTranscript)
+        }
+        guard old == .interacting || old == .decelerating else { return false }
+        if markerVisible && (userScrolling || phase == .idle) {
+            return captureEndRows(rows, active: active, fullTranscript: fullTranscript)
+        }
+        guard Self.reachedEnd(geometry) else { return false }
+        if userScrolling { return captureDuringScroll(rows, active: active, fullTranscript: fullTranscript) }
+        guard phase == .idle,
+              abs(geometry.contentSize.height + geometry.contentInsets.bottom - geometry.bounds.maxY) <= 2 else { return false }
+        return captureEndRows(rows, active: active, fullTranscript: fullTranscript)
+    }
+
+    func capture(_ message: PersistedMessage, positioned: Bool, active: Bool) -> Bool {
+        guard positioned, active, message.modelContext != nil, !message.isDeleted,
+              !message.isDeletedLocally, !message.isOutgoing, !message.isRead else { return false }
+        let id = message.id
+        guard pending[id]?.message !== message else { return false }
+        pending[id] = Entry(message: message)
+        return true
+    }
+
+    func markRead(in context: ModelContext, profile: String, threadID: String,
+                  save: (ModelContext) throws -> Void = { try $0.save() }) throws -> Bool {
+        guard !pending.isEmpty else { return false }
+        var changed: [PersistedMessage] = []
+        for (id, entry) in pending {
+            // A row may be deleted, moved or read elsewhere during the delay.
+            guard let message = entry.message, message.modelContext === context, !message.isDeleted,
+                  message.id == id, !message.isDeletedLocally, !message.isOutgoing, !message.isRead,
+                  message.deviceProfileID == profile, message.threadID == threadID else { continue }
+            message.isRead = true
+            changed.append(message)
+        }
+        if !changed.isEmpty {
+            do {
+                try save(context)
+            } catch {
+                // A context rollback would discard unrelated edits. Restore only
+                // this batch and keep its weak entries for revalidation on retry.
+                for row in changed where row.modelContext === context && !row.isDeleted {
+                    row.isRead = false
+                }
+                throw error
+            }
+        }
+        pending.removeAll(keepingCapacity: true)
+        return !changed.isEmpty
+    }
+}
+
+/// Scope the timer to the row. Leaving the viewport or the active scene
+/// cancels the wait even if SwiftUI keeps the lazy row alive offscreen.
+private struct TranscriptReadVisibility: ViewModifier {
+    let id: UUID
+    let enabled: Bool
+    let atEnd: Bool
+    let onRead: (UUID, Bool) -> Void
+    @State private var visible = false
+
+    func body(content: Content) -> some View {
+        content
+            .onGeometryChange(for: Bool.self) { geometry in
+                guard let viewport = geometry.bounds(of: .scrollView(axis: .vertical)) else { return false }
+                return TranscriptReadProgress.isVisible(
+                    row: CGRect(origin: .zero, size: geometry.size), viewport: viewport)
+            } action: { visible = $0 }
+            // Short unread sections can already fit when positioning finishes.
+            // There may never be a drag, a jump or a second marker transition.
+            .onChange(of: enabled && visible && atEnd ? id : nil, initial: true) { _, ready in
+                if let ready { onRead(ready, true) }
+            }
+            .task(id: enabled && visible && !atEnd ? id : nil) {
+                guard enabled, visible, !atEnd else { return }
+                do { try await Task.sleep(for: .milliseconds(200)) }
+                catch { return }
+                if !Task.isCancelled { onRead(id, false) }
+            }
+    }
+}
+
+/// Page by local receipt time. Mesh senders can have skewed clocks and
+/// restored rows can share a timestamp, so break ties by persistent UUID.
+struct TranscriptHistory {
+    struct Cursor {
+        let date: Date
+        let id: UUID
+
+        init(_ row: PersistedMessage) {
+            date = row.receivedAt
+            id = row.id
+        }
+    }
+
+    struct Window {
+        var first: Cursor?
+        var includeHidden = false
+        static let all = Window(first: nil, includeHidden: true)
+        static let allVisible = Window(first: nil)
+    }
+
+    static let pageSize = 100
+    private let scope: Predicate<PersistedMessage>
+    private let oldestFirst = [SortDescriptor(\PersistedMessage.receivedAt), SortDescriptor(\PersistedMessage.id, order: .reverse)]
+
+    init(profileID: String, thread: ChatThread) {
+        switch thread {
+        case let .channel(channel):
+            let index = channel.index
+            scope = #Predicate {
+                $0.deviceProfileID == profileID && !$0.isDeletedLocally && $0.channelIndex == index
+            }
+        case let .direct(_, hex), let .room(_, hex):
+            let kind: String
+            if case .room = thread { kind = MessageKind.room.rawValue }
+            else { kind = MessageKind.direct.rawValue }
+            scope = #Predicate {
+                $0.deviceProfileID == profileID && !$0.isDeletedLocally && $0.kindRawValue == kind && $0.peerPublicKeyHex == hex
+            }
+        }
+    }
+
+    var hidden: FetchDescriptor<PersistedMessage> {
+        let scope = scope
+        var query = FetchDescriptor<PersistedMessage>(predicate: #Predicate { scope.evaluate($0) && $0.isKeywordFiltered })
+        query.fetchLimit = 1
+        return query
+    }
+
+    /// Keep the lower bound fixed across live arrivals. A rolling fetch
+    /// limit would evict rows while someone was reading them.
+    func transcript(_ window: Window) -> FetchDescriptor<PersistedMessage> {
+        let scope = scope
+        if window.includeHidden { return FetchDescriptor(predicate: scope, sortBy: oldestFirst) }
+        guard let first = window.first else {
+            return FetchDescriptor(predicate: #Predicate { scope.evaluate($0) && !$0.isKeywordFiltered }, sortBy: oldestFirst)
+        }
+        let date = first.date, id = first.id
+        return FetchDescriptor(predicate: #Predicate {
+            scope.evaluate($0) && !$0.isKeywordFiltered &&
+            ($0.receivedAt > date || ($0.receivedAt == date && $0.id <= id))
+        }, sortBy: oldestFirst)
+    }
+
+    func page(in context: ModelContext, before: Cursor? = nil, searchID: UUID? = nil) throws -> Window {
+        let scope = scope
+        let visible = #Predicate<PersistedMessage> { scope.evaluate($0) && !$0.isKeywordFiltered }
+        var query = FetchDescriptor(predicate: visible, sortBy: [
+            SortDescriptor(\PersistedMessage.receivedAt, order: .reverse), SortDescriptor(\PersistedMessage.id)
+        ])
+        if let before {
+            let date = before.date, id = before.id
+            query.predicate = #Predicate {
+                visible.evaluate($0) && ($0.receivedAt < date || ($0.receivedAt == date && $0.id > id))
+            }
+        }
+        query.fetchLimit = Self.pageSize + 1
+        let rows = try context.fetch(query)
+        guard rows.count > Self.pageSize else { return .allVisible }
+        var first = Cursor(rows[Self.pageSize - 1])
+        if before == nil {
+            // The opening snapshot must contain every visible unread row
+            // even when global search takes priority over the divider.
+            let date = first.date, id = first.id
+            let needed: Predicate<PersistedMessage>
+            if let searchID {
+                needed = #Predicate { (!$0.isOutgoing && !$0.isRead) || $0.id == searchID }
+            } else {
+                needed = #Predicate { !$0.isOutgoing && !$0.isRead }
+            }
+            var required = FetchDescriptor<PersistedMessage>(predicate: #Predicate {
+                visible.evaluate($0) && needed.evaluate($0)
+            }, sortBy: oldestFirst)
+            required.fetchLimit = 1
+            if let row = try context.fetch(required).first,
+               row.receivedAt < date || (row.receivedAt == date && row.id > id) {
+                first = Cursor(row)
+                var earlier = FetchDescriptor(predicate: visible, sortBy: oldestFirst)
+                earlier.fetchLimit = 1
+                if try context.fetch(earlier).first?.id == first.id { return .allVisible }
+            }
+        }
+        return Window(first: first)
+    }
+}
+
 struct ChatDetailView: View {
+    let connection: DeviceConnection
+    let services: DeviceServices
+    let thread: ChatThread
+    var showsDismissButton = false
+    var scrollToMessageID: UUID?
+
+    private struct Visit: Hashable {
+        let profile: String
+        let thread: String
+        let target: UUID?
+    }
+
+    var body: some View {
+        Loader(chat: self)
+            .id(Visit(profile: connection.profileID, thread: thread.threadID, target: scrollToMessageID))
+    }
+
+    private struct Loader: View {
+        let chat: ChatDetailView
+        @Environment(\.modelContext) private var context
+        @State private var window: TranscriptHistory.Window?
+
+        var body: some View {
+            if let current = window {
+                ConversationTranscript(chat: chat, window: current) { window = $0 }
+            } else {
+                ProgressView().task {
+                    let history = TranscriptHistory(profileID: chat.connection.profileID, thread: chat.thread)
+                    window = (try? history.page(in: context, searchID: chat.scrollToMessageID)) ?? .allVisible
+                }
+            }
+        }
+    }
+
+    static func leadingCallsign(in text: String) -> String? {
+        ConversationTranscript.leadingCallsign(in: text)
+    }
+}
+
+private struct ConversationTranscript: View {
+    let history: TranscriptHistory
+    let window: TranscriptHistory.Window
+    let updateWindow: (TranscriptHistory.Window) -> Void
+    @Query private var hiddenMessages: [PersistedMessage]
+    @State private var prependAnchor: UUID?
+
+    private struct Tail: Equatable {
+        let count: Int
+        let id: UUID?
+    }
+
     let connection: DeviceConnection
     let services: DeviceServices
     let thread: ChatThread
@@ -39,7 +399,6 @@ struct ChatDetailView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     private let actionToast = ActionToastCenter.shared
 
-    @State private var photoPickerItem: PhotosPickerItem?
     @State private var isSending = false
     @State private var pathMessage: PersistedMessage?
     @State private var detailsMessage: PersistedMessage?
@@ -54,16 +413,10 @@ struct ChatDetailView: View {
     /// live). Code that scrolls just scrolls; the geometry says where it
     /// landed.
     @State private var isAtScrollBottom = true
-    /// Snapshot of the first unread message when the conversation opened.
-    /// Captured once because scheduleMarkThreadAsRead() flips isRead ~500ms
-    /// later — a live-computed divider would vanish almost immediately.
-    @State private var newMessagesDividerID: UUID?
-    /// Snapshot of which messages were unread when the conversation
-    /// opened, captured alongside newMessagesDividerID for the same
-    /// reason: scheduleMarkThreadAsRead() flips isRead ~500ms after
-    /// appear, long before a person could plausibly notice "Catch Me Up"
-    /// and tap it — a live isRead check would already be empty by then.
-    @State private var unreadSnapshotIDs: Set<UUID> = []
+    @State private var isBrowsingTranscript = false
+    // Keep both the divider and Catch Me Up stable after the deferred read save.
+    @State private var opening: TranscriptOpening?
+    private var unreadSnapshotIDs: Set<UUID> { opening?.unreadIDs ?? [] }
     /// IDs of ChannelSenderWatch rows for this device, loaded once so each
     /// message's context menu (built with its row) doesn't query the store.
     @State private var watchedSenderIDs: Set<String>?
@@ -76,12 +429,18 @@ struct ChatDetailView: View {
     @Environment(\.openURL) private var systemOpenURL
     @State private var exportedTextURL: URL?
     @State private var exportedPDFURL: URL?
-    @State private var isCatchingUp = false
-    @State private var catchMeUpResult: CatchMeUpResult?
+    @State private var catchMeUpResult: CatchUpDigest?
+    @State private var catchUpSource: UUID?
     @Environment(\.dismiss) private var dismiss
     @State private var composerDraftRequest: String?
     @State private var composerMentionRequest: String?
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var endMarkerVisible = false
+    @State private var endSaveQueued = false
+    @State private var readProgress = TranscriptReadProgress()
+    @State private var storageVisit = UUID()
     @State private var readPersistenceTask: Task<Void, Never>?
+    @State private var readSaveFailed = false
     @State private var pendingOutgoingMessages: [PersistedMessage] = []
     /// Reverse-geocoded "City, ST" for the connected node's own GPS
     /// position, included in ACK message drafts below. Resolved once per
@@ -127,62 +486,30 @@ struct ChatDetailView: View {
     /// larger accessibility text size.
     @ScaledMetric(relativeTo: .largeTitle) private var jumpToLatestIconSize: CGFloat = 42
 
-    init(connection: DeviceConnection, services: DeviceServices, thread: ChatThread, scrollToMessageID: UUID? = nil) {
-        self.connection = connection
-        self.services = services
-        self.thread = thread
-        self.scrollToMessageID = scrollToMessageID
-        let profileID = connection.profileID
+    init(chat: ChatDetailView, window: TranscriptHistory.Window, updateWindow: @escaping (TranscriptHistory.Window) -> Void) {
+        connection = chat.connection
+        services = chat.services
+        thread = chat.thread
+        scrollToMessageID = chat.scrollToMessageID
+        showsDismissButton = chat.showsDismissButton
+        self.window = window
+        self.updateWindow = updateWindow
+        let profileID = chat.connection.profileID
+        let history = TranscriptHistory(profileID: profileID, thread: chat.thread)
+        self.history = history
+        _messages = Query(history.transcript(window))
+        _hiddenMessages = Query(history.hidden)
         _allContacts = Query(filter: #Predicate<PersistedContact> { $0.deviceProfileID == profileID })
         let threadID = thread.threadID
         _scheduledMessages = Query(
             filter: #Predicate<ScheduledMessage> { $0.deviceProfileID == profileID && $0.threadID == threadID },
             sort: \ScheduledMessage.scheduledAt
         )
-        switch thread {
-        case let .direct(_, peerHex):
-            _messages = Query(
-                filter: #Predicate<PersistedMessage> {
-                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false && $0.peerPublicKeyHex == peerHex
-                },
-                // receivedAt, not senderTimestamp: MeshCore is a
-                // store-and-forward mesh, so a message's claimed send time
-                // (set by the ORIGIN node, whose clock this phone can't
-                // vouch for, and which can sit in a relay queue for an
-                // unpredictable stretch before reaching this device) is
-                // not a reliable ordering key. Sorting by it let a
-                // message that took a slow path arrive and insert itself
-                // back into the MIDDLE of history this device had already
-                // displayed and marked read — confirmed live: "it puts
-                // the 'New Messages' tag way above even my last post,"
-                // because the unread divider (which anchors on the first
-                // unread message in display order) landed on exactly that
-                // late arrival. receivedAt is this device's own clock,
-                // stamped the moment the row was actually persisted here
-                // — always monotonically increasing, so new content can
-                // only ever appear at the bottom, where "new" belongs.
-                sort: \.receivedAt
-            )
-        case let .room(_, roomHex):
-            let roomKindRawValue = MessageKind.room.rawValue
-            _messages = Query(
-                filter: #Predicate<PersistedMessage> {
-                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false && $0.kindRawValue == roomKindRawValue && $0.peerPublicKeyHex == roomHex
-                },
-                sort: \.receivedAt
-            )
-        case let .channel(channel):
-            let index = channel.index
-            _messages = Query(
-                filter: #Predicate<PersistedMessage> {
-                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false && $0.channelIndex == index
-                },
-                sort: \.receivedAt
-            )
-        }
     }
 
-    private var threadMessages: [PersistedMessage] {
+    private var threadMessages: [PersistedMessage] { mergedMessages(messages) }
+
+    private func mergedMessages(_ messages: [PersistedMessage]) -> [PersistedMessage] {
         guard !pendingOutgoingMessages.isEmpty else { return messages }
         let persistedIDs = Set(messages.map(\.id))
         // The query already hides locally deleted rows; the optimistic copy
@@ -202,13 +529,22 @@ struct ChatDetailView: View {
     private func transcriptRow(index: Int, message: PersistedMessage, in displayedMessages: [PersistedMessage], hopIndex: RepeaterResolver.Index?, contactsByName: [String: PersistedContact]) -> some View {
         let startsGroup = startsMessageGroup(at: index, in: displayedMessages)
         let endsGroup = endsMessageGroup(at: index, in: displayedMessages)
+        // The last bubble can finish its normal visibility dwell before the
+        // bottom marker arrives. Promote that save so the badge refresh cannot
+        // be lost when the later marker finds nothing left to persist.
+        let refreshOnRead = index == displayedMessages.count - 1 && !isSearchingInChat
+            && scrollToMessageID == nil && !showWeatherPostsOnly && !message.isKeywordFiltered
         VStack(alignment: .leading, spacing: 8) {
-            if message.id == newMessagesDividerID {
+            if message.id == opening?.dividerID {
                 NewMessagesDivider()
             }
             MessageBubbleView(
                 message: message,
                 senderName: senderName(for: message),
+                peerMedia: services.messaging.peerMedia,
+                mediaRadio: connection.selfInfo,
+                reactionPreview: MeshReaction.preview(for: message, preceding: displayedMessages.prefix(index),
+                                                      ownName: connection.selfInfo?.name ?? connection.displayName),
                 resolvedPathSummary: hopIndex.flatMap { pathSummary(for: message, index: $0) },
                 onRetry: message.isOutgoing ? { resend(message) } : nil,
                 avatar: isGroupThread ? avatar(for: message, contactsByName: contactsByName) : nil,
@@ -222,6 +558,14 @@ struct ChatDetailView: View {
                 messageContextMenu(for: message)
             }
         }
+        .modifier(TranscriptReadVisibility(id: message.id,
+            enabled: hasPositionedInitialMessages && scenePhase == .active && !message.isOutgoing && !message.isRead,
+            atEnd: endMarkerVisible && !isSearchingInChat && scrollToMessageID == nil
+                && !showWeatherPostsOnly && !message.isKeywordFiltered,
+            onRead: { [weak message] id, atEnd in
+                guard let message, message.modelContext != nil, !message.isDeleted, message.id == id else { return }
+                scheduleVisibleRead(message, atEnd: atEnd || refreshOnRead)
+            }))
         .id(message.id)
         .padding(.top, startsGroup ? 10 : 0)
         .padding(.horizontal, 6).padding(.vertical, message.id == highlightedMessageID ? 4 : 0)
@@ -255,8 +599,8 @@ struct ChatDetailView: View {
     /// run: one name label at the top, one avatar at the bottom, and
     /// tighter spacing in between.
     private func isSameRun(_ earlier: PersistedMessage, _ later: PersistedMessage) -> Bool {
-        senderKey(for: earlier) == senderKey(for: later)
-            && later.receivedAt.timeIntervalSince(earlier.receivedAt) <= 300
+        MessageDisplayUtils.isSameRun(earlierSenderKey: senderKey(for: earlier), laterSenderKey: senderKey(for: later),
+                                      earlierReceivedAt: earlier.receivedAt, laterReceivedAt: later.receivedAt)
     }
 
     private func startsMessageGroup(at index: Int, in messages: [PersistedMessage]) -> Bool {
@@ -281,10 +625,6 @@ struct ChatDetailView: View {
         case .direct:
             return nil
         }
-    }
-
-    private func firstUnreadMessageID(in messages: [PersistedMessage]) -> UUID? {
-        messages.first(where: { !$0.isOutgoing && !$0.isRead })?.id
     }
 
     // MARK: - In-conversation search
@@ -379,6 +719,7 @@ struct ChatDetailView: View {
                     }
             }
             // Sheet presentation covers RootView's toast overlay.
+            .safeAreaInset(edge: .top, spacing: 0) { SyncProgressBanner(connection: connection) }
             .actionToastSurface()
             .frame(minWidth: 420, minHeight: 480)
         } else {
@@ -404,6 +745,7 @@ struct ChatDetailView: View {
                     }
             }
             // Sheet presentation covers RootView's toast overlay.
+            .safeAreaInset(edge: .top, spacing: 0) { SyncProgressBanner(connection: connection) }
             .actionToastSurface()
             #if os(macOS)
             // See DeviceScannerView: a sheet with no explicit size can
@@ -442,6 +784,17 @@ struct ChatDetailView: View {
         return VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 VStack(spacing: 0) {
+                    if readSaveFailed {
+                        HStack {
+                            Label("Couldn’t save read status.", systemImage: "exclamationmark.triangle")
+                            Spacer()
+                            Button("Retry") { flushVisibleReads() }
+                        }
+                        .font(.callout)
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
+                        Divider()
+                    }
                     if isSearchingInChat {
                         chatSearchBar(displayedMessages: displayedMessages, proxy: proxy)
                         Divider()
@@ -449,25 +802,48 @@ struct ChatDetailView: View {
                 ZStack(alignment: .bottomTrailing) {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 3) {
+                            if let first = window.first {
+                                Button("Load earlier messages", systemImage: "chevron.up") {
+                                    prependAnchor = displayedMessages.first?.id
+                                    updateWindow((try? history.page(in: modelContext, before: first)) ?? .allVisible)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                            }
                             // Identity must be the message id, not the index:
                             // index identity makes an insert look like "every
                             // row after N changed", which defeats lazy reuse,
                             // resets per-bubble @State (translation, highlight
                             // cache), and breaks append animations.
-                            ForEach(Array(displayedMessages.enumerated()), id: \.element.id) { index, message in
+                            ForEach(displayedMessages.indices.lazy.map { (offset: $0, element: displayedMessages[$0]) }, id: \.element.id) { index, message in
                                 transcriptRow(index: index, message: message, in: displayedMessages, hopIndex: hopIndex, contactsByName: contactsByName)
                             }
                             // The very end of the transcript, past the last
                             // bubble's footer and padding, for jump-to-latest.
                             Color.clear
                                 .frame(height: 1)
+                                .onScrollVisibilityChange(threshold: 0.5) { visible in
+                                    endMarkerVisible = visible
+                                    if readProgress.markerChanged(visible, rows: displayedMessages,
+                                        active: scenePhase == .active && hasPositionedInitialMessages,
+                                        fullTranscript: !isSearchingInChat && scrollToMessageID == nil && !showWeatherPostsOnly) {
+                                        flushVisibleReads(atEnd: true)
+                                    }
+                                }
                                 .id(Self.transcriptBottomID)
                         }
+                        .scrollTargetLayout()
                         .padding()
                     }
                     #if os(iOS)
                     .scrollDismissesKeyboard(.interactively)
                     #endif
+                    .onChange(of: scenePhase) { _, phase in
+                        if phase != .active {
+                            readProgress.resetGesture()
+                            flushVisibleReads()
+                        }
+                    }
                     // Drives the jump-to-latest button from real scroll
                     // geometry. A lazy-stack sentinel with onAppear/onDisappear
                     // did this before, but toggling the button changed the
@@ -477,115 +853,52 @@ struct ChatDetailView: View {
                     // storm AppKit terminates with NSGenericException. This
                     // action only fires when the computed value changes, so it
                     // cannot oscillate within a layout pass.
-                    .onScrollGeometryChange(for: Int.self) { geometry in
-                        // Distance between current scroll position and the
-                        // true maximum offset. Uses containerSize/contentSize
-                        // directly to avoid ambiguity with contentInsets
-                        // (which vary unpredictably with keyboard safe-area
-                        // adjustments across iOS versions). CGFloat fires on
-                        // every geometry change rather than only on Bool
-                        // transitions, so the threshold crossing can't be
-                        // missed.
-                        //
-                        // Deliberately NOT clamped to 0 here. contentOffset.y
-                        // can never legitimately exceed maxOffset from real
-                        // user scrolling — UIScrollView itself prevents
-                        // that — so a negative result only happens when
-                        // contentSize hasn't caught up yet with a
-                        // just-inserted row: a transient SwiftUI layout race
-                        // seen specifically during a burst of rapid inserts
-                        // (confirmed live — reported while "synchronizing
-                        // messages from the node," which drains queued
-                        // messages one every ~100ms on reconnect). Clamping
-                        // this to 0 collapsed that race into the same value
-                        // as "genuinely at the bottom," which is exactly
-                        // what forced a scroll-to-bottom mid-sync even while
-                        // scrolled away reading history. The action below
-                        // treats a negative value as "don't trust this
-                        // tick" instead.
-                        let maxOffset = max(0, geometry.contentSize.height - geometry.containerSize.height)
-                        let distanceFromBottom = maxOffset - geometry.contentOffset.y
-                        // Reduced to a tri-state here, in the transform, so
-                        // the action only runs when it changes rather than
-                        // on every momentum-scroll frame: -1 = untrusted
-                        // tick, 0 = scrolled into history, 1 = at bottom.
-                        if distanceFromBottom < 0 { return -1 }
-                        return distanceFromBottom <= 150 ? 1 : 0
-                    } action: { _, state in
-                        // 44pt was too tight — a message bubble is taller
-                        // than that, so scrolling up by even a sliver (one
-                        // partial row) immediately crossed it and popped the
-                        // arrow back in. Confirmed live: "if you scroll
-                        // slightly below the last message, the arrow
-                        // reappears." 150pt tolerates that slop while still
-                        // catching a genuine scroll into history.
-                        guard state >= 0 else { return }
-                        let isAtBottom = state == 1
-                        // Confirmed live: "[Invalid Configuration]
-                        // <OnScrollGeometryChange Modifier> tried to update
-                        // multiple times per frame" + visible scroll
-                        // stutter. This fires on essentially every frame
-                        // during momentum scrolling; writing isAtScrollBottom
-                        // synchronously here toggles the jump-arrow button's
-                        // existence in the same transaction SwiftUI is still
-                        // computing THIS geometry change in, which is
-                        // exactly the "updated twice in one frame" case the
-                        // diagnostic is warning about. Deferring one runloop
-                        // turn — the same technique already used elsewhere
-                        // in this file for analogous same-transaction races
-                        // — moves the write out of that transaction instead.
-                        DispatchQueue.main.async {
-                            if isAtScrollBottom != isAtBottom { isAtScrollBottom = isAtBottom }
+                    // Arrow proximity tolerates a partial row. Read completion below
+                    // still requires the end marker or precise geometry.
+                    .tracksBottomProximity(isAtBottom: $isAtScrollBottom)
+                    .onScrollGeometryChange(for: Bool.self) { geometry in
+                        TranscriptReadProgress.reachedEnd(geometry)
+                    } action: { _, atEnd in
+                        if atEnd, readProgress.captureDuringScroll(displayedMessages,
+                            active: scenePhase == .active && hasPositionedInitialMessages,
+                            fullTranscript: !isSearchingInChat && scrollToMessageID == nil && !showWeatherPostsOnly) {
+                            flushVisibleReads(atEnd: true)
                         }
+                    }
+                    .onScrollPhaseChange { old, phase, context in
+                        if readProgress.captureAtEnd(displayedMessages, from: old, to: phase,
+                            geometry: context.geometry, active: scenePhase == .active && hasPositionedInitialMessages,
+                            fullTranscript: !isSearchingInChat && scrollToMessageID == nil && !showWeatherPostsOnly) {
+                            flushVisibleReads(atEnd: true)
+                        }
+                        if phase == .tracking || phase == .interacting {
+                            hasPositionedInitialMessages = true
+                        }
+                        isBrowsingTranscript = phase == .tracking || phase == .interacting || phase == .decelerating
                     }
                     // Pull to refresh fetches anything still queued on the node.
                     .refreshable {
                         await connection.currentSession?.requestMessageDrain()
                     }
-                    .onChange(of: displayedMessages.count) { oldCount, newCount in
-                        // Only pull the view to the bottom when the user is
-                        // already there — OR the user has explicitly opted
-                        // into always following the live conversation
-                        // (Settings > Chats), overriding the "don't yank
-                        // someone away from history" courtesy entirely.
-                        //
-                        // Used to also override on isKeyboardVisible (any
-                        // time the keyboard was up at all), to cover a reply
-                        // landing just short of the old, tight 44pt "at
-                        // bottom" threshold while composing. That threshold
-                        // is now 150pt (see onScrollGeometryChange above),
-                        // which already covers that gap on its own — and the
-                        // keyboard override had a real cost: the keyboard
-                        // can stay up while the user scrolls away to read
-                        // history (it doesn't dismiss just because they
-                        // scrolled), so it kept yanking them back to the
-                        // bottom on every new arrival regardless of how far
-                        // they'd deliberately scrolled. Confirmed live: "I
-                        // had scrolled up... a new message came in and it
-                        // scrolled all the way down." isAtScrollBottom alone
-                        // (plus the one-time jump in keyboardWillShow below)
-                        // is the correct signal here.
-                        guard hasPositionedInitialMessages, isAtScrollBottom || alwaysAutoScrollToLatest else { return }
-                        if newCount > oldCount, let last = displayedMessages.last {
-                            // Deferred one runloop turn: a brand-new row
-                            // added to the LazyVStack this same update cycle
-                            // isn't necessarily laid out yet when scrollTo
-                            // runs synchronously, so the scroll can land
-                            // short of the real bottom — same class of race
-                            // as the keyboard-show handler above, just
-                            // triggered by new content instead of a keyboard
-                            // resize. Confirmed live: messages still landed
-                            // behind the keyboard with Always Auto-Scroll on.
-                            DispatchQueue.main.async {
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    proxy.scrollTo(last.id, anchor: .bottom)
-                                }
-                            }
-                        }
+                    .onChange(of: displayedMessages.first?.id) { _, _ in
+                        guard let anchor = prependAnchor else { return }
+                        prependAnchor = nil
+                        proxy.scrollTo(anchor, anchor: .top)
+                    }
+                    .onChange(of: Tail(count: displayedMessages.count, id: displayedMessages.last?.id)) { old, new in
+                        guard old.id != new.id else { return }
+                        let oldCount = old.count, newCount = new.count
+                        guard newCount > oldCount, hasPositionedInitialMessages,
+                              alwaysAutoScrollToLatest || (isAtScrollBottom && !isBrowsingTranscript)
+                        else { return }
+                        // A reconnect can append faster than a scroll animation can finish.
+                        // The bottom marker already exists before the new row is measured.
+                        proxy.scrollTo(Self.transcriptBottomID, anchor: .bottom)
                     }
 
                     if hasPositionedInitialMessages && !isAtScrollBottom {
                         Button {
+                            readProgress.requestLatest(displayedMessages)
                             scrollToLatest(proxy)
                         } label: {
                             if #available(iOS 26, macOS 26, *) {
@@ -607,40 +920,51 @@ struct ChatDetailView: View {
                         .accessibilityLabel("Jump to latest message")
                     }
                 }
-                .task(id: displayedMessages.count) {
-                    guard !hasPositionedInitialMessages else { return }
-
-                    unreadSnapshotIDs = Set(displayedMessages.filter { !$0.isOutgoing && !$0.isRead }.map(\.id))
-
-                    if let targetID = scrollToMessageID, displayedMessages.contains(where: { $0.id == targetID }) {
-                        // Deferred one runloop turn: the LazyVStack's rows
-                        // for a freshly-opened long conversation aren't laid
-                        // out yet on the very first task tick, and an
-                        // immediate scrollTo here reliably lands short of
-                        // the real target (same class of timing issue as
-                        // the jump-to-latest button's own deferred retry).
-                        DispatchQueue.main.async {
-                            proxy.scrollTo(targetID, anchor: .center)
-                        }
-                        highlightedMessageID = targetID
+                .sheet(item: $catchMeUpResult, onDismiss: {
+                    guard let id = catchUpSource else { return }
+                    catchUpSource = nil
+                    guard let row = displayedMessages.first(where: { $0.id == id }),
+                          CatchUpDigest.eligible(row, profile: connection.profileID, thread: thread.threadID,
+                                                 unread: unreadSnapshotIDs) else {
+                        actionToast.show("Original message unavailable.")
+                        return
+                    }
+                    jumpToMatch(row, proxy: proxy)
+                }) { digest in
+                    CatchMeUpView(digest: digest) { catchUpSource = $0 }
+                }
+                .onChange(of: displayedMessages.isEmpty, initial: true) { _, empty in
+                    guard !empty, opening == nil else { return }
+                    opening = TranscriptOpening(displayedMessages, searchID: scrollToMessageID)
+                }
+                // Run in the updated hierarchy that already contains the divider.
+                // An append during navigation must not restart this task or trigger
+                // the normal jump-to-latest handler before the first layout settles.
+                .task(id: opening?.target) {
+                    guard let opening, !hasPositionedInitialMessages else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, !hasPositionedInitialMessages else { return }
+                    switch opening.target {
+                    case let .search(id):
+                        proxy.scrollTo(id, anchor: .center)
+                        highlightedMessageID = id
                         highlightClearTask = Task {
                             try? await Task.sleep(for: .seconds(2))
                             guard !Task.isCancelled else { return }
                             highlightedMessageID = nil
                         }
-                    } else if let unreadID = firstUnreadMessageID(in: displayedMessages) {
-                        newMessagesDividerID = unreadID
-                        proxy.scrollTo(unreadID, anchor: .top)
-                    } else if let last = displayedMessages.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                    case let .unread(id):
+                        proxy.scrollTo(id, anchor: .top)
+                        // Variable-height lazy rows can change the estimated offset
+                        // after the first jump. Correct once unless the user took over.
+                        do { try await Task.sleep(for: .milliseconds(150)) }
+                        catch { return }
+                        guard !Task.isCancelled, !hasPositionedInitialMessages else { return }
+                        proxy.scrollTo(id, anchor: .top)
+                    case let .latest(id):
+                        proxy.scrollTo(id, anchor: .bottom)
                     }
-
                     hasPositionedInitialMessages = true
-                    // Let the newly selected conversation render and accept
-                    // focus before SwiftData writes its unread-state batch.
-                    // Saving this synchronously here delayed both channel
-                    // navigation and the first keyboard presentation.
-                    scheduleMarkThreadAsRead()
                 }
                 #if os(iOS)
                 // Focusing the composer brings the keyboard up over the
@@ -747,29 +1071,9 @@ struct ChatDetailView: View {
                     }
                 }
             }
-            if case .channel = thread {
-                ToolbarItem(placement: .secondaryAction) {
-                    Button(showWeatherPostsOnly ? "Show All Messages" : "Weather Posts Only", systemImage: "cloud.sun") {
-                        showWeatherPostsOnly.toggle()
-                    }
-                }
-            }
-            if threadMessages.contains(where: \.isKeywordFiltered) {
-                ToolbarItem(placement: .secondaryAction) {
-                    Button(showKeywordFilteredMessages ? "Hide Filtered Messages" : "Show Filtered Messages", systemImage: "line.3.horizontal.decrease.circle") {
-                        showKeywordFilteredMessages.toggle()
-                    }
-                }
-            }
-            if !scheduledMessages.isEmpty {
-                ToolbarItem(placement: .secondaryAction) {
-                    Button("\(scheduledMessages.count) Scheduled", systemImage: "clock.badge") {
-                        showingScheduledMessages = true
-                    }
-                }
-            }
             ToolbarItem(placement: .primaryAction) {
                 Button("Search in Conversation", systemImage: "magnifyingglass") {
+                    if window.first != nil { updateWindow(.allVisible) }
                     withAnimation { isSearchingInChat.toggle() }
                     if isSearchingInChat {
                         chatSearchFieldFocused = true
@@ -779,90 +1083,56 @@ struct ChatDetailView: View {
                     }
                 }
             }
-            if case let .channel(channel) = thread {
-                ToolbarItem(placement: .secondaryAction) {
-                    // All / Mentions Only / Mute for this channel. Mentions
-                    // Only notifies only when a message names this node.
-                    Picker(selection: Binding(
-                        get: { channel.notificationLevel },
-                        set: { level in
-                            channel.notificationLevel = level
-                            try? modelContext.save()
-                            actionToast.show(level.confirmation(for: channel.name))
-                        }
-                    )) {
-                        ForEach(ConversationNotificationLevel.allCases) { level in
-                            Label(level.title, systemImage: level.systemImage).tag(level)
-                        }
-                    } label: {
-                        Label("Notifications", systemImage: channel.notificationLevel.systemImage)
-                    }
-                    .pickerStyle(.menu)
-                }
-            }
-            ToolbarItem(placement: .secondaryAction) {
-                Button {
-                    catchMeUp()
-                } label: {
-                    // A toolbar item this size normally renders icon-only,
-                    // so the "Catching Up…" text alone was never actually
-                    // visible — swapping the icon itself for a spinner is
-                    // the part a person can actually see while it runs.
-                    if isCatchingUp {
-                        Label {
-                            Text("Catching Up…")
-                        } icon: {
-                            ProgressView()
-                        }
-                    } else {
-                        Label("Catch Me Up", systemImage: "sparkles")
-                    }
-                }
-                .disabled(unreadSnapshotIDs.isEmpty || isCatchingUp)
-            }
-            ToolbarItem(placement: .secondaryAction) {
+            #if os(macOS)
+            // On the Mac every secondary item sits inline in the window's
+            // toolbar, which filled it with icons and pushed the rest into a
+            // » overflow. Catch Me Up and Search stay visible; everything
+            // else goes in one More menu, as in Mail and Messages.
+            ToolbarItem(placement: .primaryAction) { catchMeUpButton }
+            ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    Button("Prepare Text Transcript") {
-                        exportedTextURL = ConversationExporter.writePlainTextFile(title: thread.title, lines: exportLines)
-                        actionToast.show(exportedTextURL != nil ? "Text ready — tap Share" : "Nothing to export")
+                    if case .channel = thread { weatherFilterButton }
+                    if !hiddenMessages.isEmpty { keywordFilterButton }
+                    if !scheduledMessages.isEmpty { scheduledMessagesButton }
+                    if case let .channel(channel) = thread {
+                        Divider()
+                        notificationLevelPicker(for: channel)
                     }
-                    if let exportedTextURL {
-                        ShareLink("Share Text Transcript", item: exportedTextURL)
-                    }
-                    Button("Prepare PDF Transcript") {
-                        exportedPDFURL = ConversationExporter.writePDFFile(title: thread.title, lines: exportLines)
-                        actionToast.show(exportedPDFURL != nil ? "PDF ready — tap Share" : "Nothing to export")
-                    }
-                    if let exportedPDFURL {
-                        ShareLink("Share PDF Transcript", item: exportedPDFURL)
-                    }
+                    Divider()
+                    exportMenu
                 } label: {
-                    Label("Export Conversation", systemImage: "square.and.arrow.up.on.square")
+                    Label("More", systemImage: "ellipsis.circle")
                 }
+                .menuIndicator(.hidden)
+                .help("More actions for this conversation")
             }
+            #else
+            if case .channel = thread {
+                ToolbarItem(placement: .secondaryAction) { weatherFilterButton }
+            }
+            if !hiddenMessages.isEmpty {
+                ToolbarItem(placement: .secondaryAction) { keywordFilterButton }
+            }
+            if !scheduledMessages.isEmpty {
+                ToolbarItem(placement: .secondaryAction) { scheduledMessagesButton }
+            }
+            if case let .channel(channel) = thread {
+                ToolbarItem(placement: .secondaryAction) { notificationLevelPicker(for: channel) }
+            }
+            ToolbarItem(placement: .secondaryAction) { catchMeUpButton }
+            ToolbarItem(placement: .secondaryAction) { exportMenu }
+            #endif
         }
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
-        .onChange(of: messages.count) { _, _ in scheduleMarkThreadAsRead() }
+        .onAppear {
+            StorageVisits.open(storageVisit, profile: connection.profileID, thread: thread.threadID)
+        }
         .onDisappear {
-            // scheduleMarkThreadAsRead() debounces by cancelling any
-            // pending 500ms mark-as-read task and starting a fresh one
-            // every time messages.count changes — deliberate, so a burst
-            // of incoming messages doesn't trigger one SwiftData save per
-            // message. But in a genuinely busy channel, messages can keep
-            // arriving faster than every 500ms for as long as this view is
-            // open, so that pending task can keep getting cancelled and
-            // rescheduled without EVER actually running while the user is
-            // present. Leaving without that safety net meant isRead was
-            // never flipped for anything seen during the visit, so the
-            // unread divider reappeared at the same stale position next
-            // time — confirmed live: "the unread marker hasn't moved."
-            // Run it unconditionally on exit so leaving the chat always
-            // commits whatever was visible, regardless of how the debounce
-            // left things.
-            readPersistenceTask?.cancel()
-            markThreadAsRead()
+            StorageVisits.close(storageVisit)
+            readProgress.resetGesture()
+            flushVisibleReads()
         }
         // Every link in this conversation — inline text and preview cards —
         // goes through here, so a suspicious one asks first.
@@ -920,9 +1190,6 @@ struct ChatDetailView: View {
         }
         .sheet(isPresented: $showingScheduledMessages) {
             ScheduledMessagesListView(scheduledMessages: scheduledMessages)
-        }
-        .sheet(item: $catchMeUpResult) { result in
-            CatchMeUpView(text: result.text)
         }
     }
 
@@ -987,27 +1254,14 @@ struct ChatDetailView: View {
                     .font(.caption)
                     .foregroundStyle(roomPostingAllowed ? Color.secondary : Color.orange)
             }
-            HStack {
-            if case .channel = thread {
-                PhotosPicker(selection: $photoPickerItem, matching: .images) {
-                    Image(systemName: "photo")
-                }
-                .accessibilityLabel("Attach photo")
-                .onChange(of: photoPickerItem) { _, item in
-                    Task {
-                        guard let item, let data = try? await item.loadTransferable(type: Data.self),
-                              let image = PlatformImage(data: data) else { return }
-                        if case let .channel(channel) = thread {
-                            services.messaging.sendImage(image, toChannel: channel.index)
-                        }
-                        photoPickerItem = nil
-                    }
-                }
-            }
+            let address = ChatDraftAddress(profile: connection.profileID, thread: thread.threadID,
+                channelIdentity: {
+                    guard case let .channel(channel) = thread else { return nil }
+                    return channel.secretHex.isEmpty ? "name:" + channel.name : channel.secretHex.lowercased()
+                }())
             ChatComposer(
                 contacts: allContacts,
-                deviceProfileID: connection.profileID,
-                threadID: thread.threadID,
+                address: address,
                 draftRequest: $composerDraftRequest,
                 mentionRequest: $composerMentionRequest,
                 isSendEnabled: roomPostingAllowed,
@@ -1026,8 +1280,20 @@ struct ChatDetailView: View {
                     return nil
                 }(),
                 onSend: send
-            )
+            ) {
+                if case let .channel(channel) = thread {
+                    ChannelPhotoButton(channel: channel, connection: connection, messaging: services.messaging)
+                        .id(channel.id)
+                } else if case let .direct(contact?, peerHex) = thread,
+                          contact.typeRawValue == ContactType.chat.rawValue, !contact.isBlocked,
+                          contact.publicKeyHex.lowercased() == peerHex.lowercased() {
+                    DirectMediaButton(contact: contact, connection: connection, messaging: services.messaging)
+                        .id(contact.id)
+                    VoiceComposerButton(contact: contact, connection: connection, messaging: services.messaging)
+                        .id(contact.id)
+                }
             }
+            .id(address)
         }
         .padding()
     }
@@ -1066,30 +1332,128 @@ struct ChatDetailView: View {
         return true
     }
 
-    private func markThreadAsRead() {
-        var changed = false
-        // Outgoing rows are never unread notifications. Marking them on
-        // entry needlessly rewrote an entire long conversation and delayed
-        // the composer while SwiftData saved the changes.
-        for message in threadMessages where !message.isOutgoing && !message.isRead {
-            message.isRead = true
-            changed = true
-        }
-        if changed {
-            try? modelContext.save()
-            services.messaging.statusSurfaceDidChange()
+    private func flushVisibleReads(atEnd: Bool = false) {
+        let notifyEnd = atEnd || endSaveQueued
+        endSaveQueued = false
+        readPersistenceTask?.cancel()
+        readPersistenceTask = nil
+        do {
+            if try readProgress.markRead(in: modelContext, profile: connection.profileID, threadID: thread.threadID) {
+                services.messaging.statusSurfaceDidChange()
+                if notifyEnd {
+                    NotificationCenter.default.post(name: .swiftMeshReadThroughEnd, object: connection.profileID)
+                }
+            }
+            readSaveFailed = false
+        } catch {
+            readSaveFailed = true
         }
     }
 
-    /// Saving a large unread batch is main-actor SwiftData work. Coalesce it
-    /// behind the initial conversation transition so it cannot race the first
-    /// keyboard animation, and avoid one save per incoming message burst.
-    private func scheduleMarkThreadAsRead() {
-        readPersistenceTask?.cancel()
+    // Batch visible rows without postponing persistence on a busy channel.
+    private func scheduleVisibleRead(_ message: PersistedMessage, atEnd: Bool) {
+        let added = readProgress.capture(message, positioned: hasPositionedInitialMessages, active: scenePhase == .active)
+        if atEnd {
+            // Promote an existing middle-of-list batch too. Coalesce the visible
+            // rows from this layout pass, and flush synchronously on dismissal.
+            guard !endSaveQueued else { return }
+            endSaveQueued = true
+            readPersistenceTask?.cancel()
+            readPersistenceTask = Task { @MainActor in
+                guard !Task.isCancelled else { return }
+                flushVisibleReads()
+            }
+            return
+        }
+        guard added, readPersistenceTask == nil else { return }
         readPersistenceTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(500))
-            guard !Task.isCancelled else { return }
-            markThreadAsRead()
+            do { try await Task.sleep(for: .milliseconds(500)) }
+            catch { return }
+            readPersistenceTask = nil
+            flushVisibleReads()
+        }
+    }
+
+    // MARK: - Toolbar items (inline on iPhone and iPad, a More menu on the Mac)
+
+    private var weatherFilterButton: some View {
+        Button(showWeatherPostsOnly ? "Show All Messages" : "Weather Posts Only", systemImage: "cloud.sun") {
+            if window.first != nil { updateWindow(.allVisible) }
+            showWeatherPostsOnly.toggle()
+        }
+    }
+
+    private var keywordFilterButton: some View {
+        Button(showKeywordFilteredMessages ? "Hide Filtered Messages" : "Show Filtered Messages", systemImage: "line.3.horizontal.decrease.circle") {
+            updateWindow(.all)
+            showKeywordFilteredMessages.toggle()
+        }
+    }
+
+    private var scheduledMessagesButton: some View {
+        Button("\(scheduledMessages.count) Scheduled", systemImage: "clock.badge") {
+            showingScheduledMessages = true
+        }
+    }
+
+    /// All / Mentions Only / Mute for this channel. Mentions Only notifies
+    /// only when a message names this node.
+    private func notificationLevelPicker(for channel: PersistedChannel) -> some View {
+        Picker(selection: Binding(
+            get: { channel.notificationLevel },
+            set: { level in
+                channel.notificationLevel = level
+                try? modelContext.save()
+                actionToast.show(level.confirmation(for: channel.name))
+            }
+        )) {
+            ForEach(ConversationNotificationLevel.allCases) { level in
+                Label(level.title, systemImage: level.systemImage).tag(level)
+            }
+        } label: {
+            Label("Notifications", systemImage: channel.notificationLevel.systemImage)
+        }
+        .pickerStyle(.menu)
+    }
+
+    private var catchMeUpButton: some View {
+        Button("Catch Me Up", systemImage: "sparkles") {
+            guard MeshLogAnalysisService.isEnabled else {
+                actionToast.show("Enable Siri and on-device analysis in Settings → Mesh Analysis.")
+                return
+            }
+            guard let digest = CatchUpDigest(rows: messages, profile: connection.profileID,
+                                             thread: thread.threadID, unread: unreadSnapshotIDs,
+                                             sender: detailsSenderName(for:)) else {
+                actionToast.show("No eligible unread messages.")
+                return
+            }
+            catchMeUpResult = digest
+        }
+        .disabled(unreadSnapshotIDs.isEmpty || showWeatherPostsOnly)
+        .help("Summarize unread messages")
+    }
+
+    private var exportMenu: some View {
+        Menu {
+            Button("Prepare Text Transcript") {
+                guard let exportLines else { actionToast.show(String(localized: "Could not load conversation.")); return }
+                exportedTextURL = ConversationExporter.writePlainTextFile(title: thread.title, lines: exportLines)
+                actionToast.show(exportedTextURL != nil ? "Text ready — tap Share" : "Nothing to export")
+            }
+            if let exportedTextURL {
+                ShareLink("Share Text Transcript", item: exportedTextURL)
+            }
+            Button("Prepare PDF Transcript") {
+                guard let exportLines else { actionToast.show(String(localized: "Could not load conversation.")); return }
+                exportedPDFURL = ConversationExporter.writePDFFile(title: thread.title, lines: exportLines)
+                actionToast.show(exportedPDFURL != nil ? "PDF ready — tap Share" : "Nothing to export")
+            }
+            if let exportedPDFURL {
+                ShareLink("Share PDF Transcript", item: exportedPDFURL)
+            }
+        } label: {
+            Label("Export Conversation", systemImage: "square.and.arrow.up.on.square")
         }
     }
 
@@ -1144,14 +1508,9 @@ struct ChatDetailView: View {
         return findContact(peerHex)?.advertisedName
     }
 
-    /// The long-press "Reply" action tags a message's sender in the compose
-    /// field (`@Name `) rather than quoting the message text — MeshCore's payload is
-    /// capped around 120 characters, so quoting even a short message back
-    /// (the way MeshCore Open's "Reply to…" preview does) would eat into
-    /// an already tight budget. Only makes sense for someone else's
-    /// message; there is no Reply action on your own outgoing bubble. (A plain
-    /// tap used to do this, which tagged people by accident.)
-    private func tagSender(of message: PersistedMessage) {
+    /// A mention uses the name alone. Quoting also includes a short
+    /// plain-text excerpt. The composer preserves any unsent text.
+    private func tagSender(of message: PersistedMessage, quoting: Bool = false) {
         guard !message.isOutgoing else { return }
         let name: String?
         switch thread {
@@ -1165,7 +1524,8 @@ struct ChatDetailView: View {
             // SwiftMesh parsed out, so senderName(for:) always returns nil
             // here and there's no public key to fall back to either.
             // Best-effort: read that same convention back out of the text.
-            name = senderName(for: message)
+            name = ChannelTextPrefix.split(message.text)?.sender
+                ?? senderName(for: message)
                 ?? message.peerPublicKeyHex.map { String($0.prefix(8)) }
                 ?? Self.leadingCallsign(in: message.text)
         case let .room(room, _):
@@ -1175,13 +1535,25 @@ struct ChatDetailView: View {
         case let .direct(contact, peerHex):
             name = contact?.advertisedName ?? findContact(peerHex)?.advertisedName ?? String(peerHex.prefix(8))
         }
-        guard let name else { return }
+        guard let name else {
+            actionToast.show("Could not identify the sender.")
+            return
+        }
         // Matches the real-world mesh convention (confirmed live in the
         // Public channel: "@[KF4VE] yup, hearing you...") rather than a
         // bare "@Name" — square brackets let a multi-word handle like
         // "@[Woody Actual V4]" stay unambiguous about where the tag ends
         // and the reply text begins.
-        composerMentionRequest = name
+        if quoting {
+            let body = message.kind == .channel ? ChannelTextPrefix.body(of: message.text) : message.text
+            guard let quote = QuotedReply.prefix(author: name, body: body) else {
+                actionToast.show("This message cannot be quoted.")
+                return
+            }
+            composerMentionRequest = quote
+        } else {
+            composerMentionRequest = "@[\(name)] "
+        }
     }
 
     /// Best-effort read of the "Callsign: message" convention real channel
@@ -1193,10 +1565,7 @@ struct ChatDetailView: View {
     /// letters in it at all (a bare "11:30 meet at the ridge" timestamp
     /// isn't a callsign prefix).
     static func leadingCallsign(in text: String) -> String? {
-        guard let colonIndex = text.firstIndex(of: ":") else { return nil }
-        let label = text[text.startIndex..<colonIndex].trimmingCharacters(in: .whitespaces)
-        guard !label.isEmpty, label.count <= 30, label.contains(where: { $0.isLetter }) else { return nil }
-        return label
+        MessageDisplayUtils.leadingCallsign(in: text)
     }
 
     private func findContact(_ hex: String) -> PersistedContact? {
@@ -1226,13 +1595,7 @@ struct ChatDetailView: View {
     /// "SNR 12.3 d" reads as corrupted where a missing field reads as
     /// just absent.
     private func assembleWithinBudget(_ parts: [String], maxBytes: Int) -> String {
-        var result = ""
-        for part in parts {
-            let candidate = result.isEmpty ? part : "\(result) | \(part)"
-            guard MeshMessageLimits.byteCount(for: candidate) <= maxBytes else { break }
-            result = candidate
-        }
-        return result
+        ConversationTextBudget.assembleWithinBudget(parts, maxBytes: maxBytes)
     }
 
     /// Hop count only, never the raw hex path itself — the hex dump is
@@ -1272,10 +1635,14 @@ struct ChatDetailView: View {
     }
 
     private func resend(_ message: PersistedMessage) {
-        services.messaging.retry(message) { hex in
-            findContact(hex)
+        guard roomPostingAllowed else {
+            actionToast.show("Posting to this room isn’t permitted.")
+            return
         }
-        actionToast.show("Resending")
+        Task { @MainActor in
+            let result = await services.messaging.retry(message, contactsLookup: findContact)
+            actionToast.show(result.notice)
+        }
     }
 
     private func draftAcknowledgement(_ text: String) {
@@ -1362,6 +1729,11 @@ struct ChatDetailView: View {
             Button("Reply", systemImage: "arrowshape.turn.up.left") {
                 tagSender(of: message)
             }
+            if !message.text.isEmpty && message.kind != .room && message.imageTransferID == nil && ChatCompression.display(message) == nil {
+                Button("Quote Reply", systemImage: "text.quote") {
+                    tagSender(of: message, quoting: true)
+                }
+            }
         }
         Button("Details", systemImage: "info.circle") {
             detailsMessage = message
@@ -1423,7 +1795,7 @@ struct ChatDetailView: View {
                 }
             }
         }
-        if message.isOutgoing {
+        if message.isOutgoing && message.deliveryStatus != .sending {
             Button("Resend", systemImage: "arrow.clockwise") {
                 resend(message)
             }
@@ -1476,8 +1848,9 @@ struct ChatDetailView: View {
 
     /// Display name for the details sheet header — "You" for outgoing,
     /// otherwise the best sender identity this thread type can offer.
-    private var exportLines: [ConversationExporter.Line] {
-        threadMessages.map { message in
+    private var exportLines: [ConversationExporter.Line]? {
+        guard let all = try? modelContext.fetch(history.transcript(.all)) else { return nil }
+        return mergedMessages(all).map { message in
             ConversationExporter.Line(
                 sender: detailsSenderName(for: message),
                 timestamp: message.senderTimestamp,
@@ -1531,32 +1904,6 @@ struct ChatDetailView: View {
         }
     }
 
-    /// Backed by unreadSnapshotIDs, not a live isRead check — see that
-    /// property's doc comment for why the live flag is already useless
-    /// here by the time a person could act on this.
-    private var unreadIncomingMessages: [PersistedMessage] {
-        threadMessages.filter { !$0.isOutgoing && unreadSnapshotIDs.contains($0.id) }
-    }
-
-    /// Gathers the unread backlog and hands it to `MeshLogAnalysisService`,
-    /// which returns a graceful "disabled in Settings" string rather than a
-    /// summary if the person hasn't opted into on-device analysis —
-    /// `catchMeUp()` itself has no separate on/off check of its own.
-    private func catchMeUp() {
-        let unread = unreadIncomingMessages
-        guard !unread.isEmpty, !isCatchingUp else { return }
-        let transcript = unread.map { message in
-            "\(detailsSenderName(for: message)): \(message.imageData != nil ? "📷 Photo" : message.text)"
-        }
-        isCatchingUp = true
-        actionToast.show("Catching you up…")
-        Task {
-            let summary = await MeshLogAnalysisService.shared.summarizeUnread(transcript: transcript)
-            isCatchingUp = false
-            catchMeUpResult = CatchMeUpResult(text: summary)
-        }
-    }
-
     private func copyToClipboard(_ text: String) {
         #if canImport(UIKit)
         UIPasteboard.general.string = text
@@ -1568,7 +1915,17 @@ struct ChatDetailView: View {
 
     @ViewBuilder
     private func reactionMenu(for message: PersistedMessage) -> some View {
-        Menu("React") {
+        if MeshReaction.outgoing("👍", for: message) != nil {
+            Menu("Send Reaction", systemImage: "paperplane") {
+                ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { emoji in
+                    Button(emoji) {
+                        guard let text = MeshReaction.outgoing(emoji, for: message) else { return }
+                        _ = send(text)
+                    }
+                }
+            }
+        }
+        Menu("React Locally", systemImage: "internaldrive") {
             ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏"], id: \.self) { emoji in
                 Button(emoji) {
                     message.reactions.append(MessageReaction(emoji: emoji))
@@ -1579,30 +1936,51 @@ struct ChatDetailView: View {
     }
 }
 
-private struct CatchMeUpResult: Identifiable {
-    let id = UUID()
-    let text: String
-}
-
-/// Shown from ChatDetailView's "Catch Me Up" toolbar button. The text is
-/// already whatever MeshLogAnalysisService decided to say — a real summary,
-/// or (if on-device analysis is off, or Apple Intelligence isn't available)
-/// a plain explanation of that — so this view just displays it.
 private struct CatchMeUpView: View {
-    let text: String
+    let digest: CatchUpDigest
+    let showSource: (UUID) -> Void
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(MeshLogStorage.siriAnalysisEnabledKey) private var enabled = false
+    @State private var highlights: [UUID]?
+    @State private var loading = true
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                Text(text)
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding()
+            List {
+                if enabled {
+                    Section {
+                        Text("Showing the latest \(digest.sources.count) of \(digest.eligibleCount) eligible messages unread when you opened this chat.")
+                        if loading { ProgressView("Selecting highlights…") }
+                    }
+                    let selected = highlights ?? digest.fallback
+                    Section {
+                        ForEach(digest.sources.filter { selected.contains($0.id) }) { source in
+                            sourceButton(source)
+                        }
+                    } header: {
+                        Text(highlights == nil ? "Local highlights" : "Apple Intelligence highlights")
+                    } footer: {
+                        Text("These are excerpts from received messages. Tap one to check the original. Verify requests before acting.")
+                    }
+                    let attention = digest.sources.filter { $0.attention && !selected.contains($0.id) }
+                    if !attention.isEmpty {
+                        Section("Other mentions and possible questions") {
+                            ForEach(attention) { source in sourceButton(source) }
+                        }
+                    }
+                    let remaining = digest.sources.filter { !$0.attention && !selected.contains($0.id) }
+                    if !remaining.isEmpty {
+                        DisclosureGroup("Other sampled messages") {
+                            ForEach(remaining) { source in sourceButton(source) }
+                        }
+                    }
+                }
             }
             .navigationTitle("Catch Me Up")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
+            #else
+            .frame(minWidth: 420, minHeight: 450)
             #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -1610,12 +1988,43 @@ private struct CatchMeUpView: View {
                 }
             }
         }
+        .task(id: digest.id) {
+            let result = await digest.highlights()
+            guard !Task.isCancelled, enabled else { return }
+            highlights = result
+            loading = false
+        }
+        .onChange(of: enabled, initial: true) { if !enabled { dismiss() } }
+    }
+
+    private func sourceButton(_ source: CatchUpDigest.Source) -> some View {
+        Button {
+            showSource(source.id)
+            dismiss()
+        } label: {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(verbatim: source.sender).font(.subheadline.bold()).lineLimit(1)
+                    Spacer()
+                    Text(source.receivedAt, format: .dateTime.month().day().hour().minute())
+                        .font(.caption).foregroundStyle(.secondary)
+                    Image(systemName: "arrow.up.forward").accessibilityHidden(true)
+                }
+                Text(verbatim: source.body).lineLimit(4)
+                if source.mention { Label("Mention", systemImage: "at").font(.caption) }
+                if source.question { Label("Possible question", systemImage: "questionmark.bubble").font(.caption) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Show original message")
     }
 }
 
 /// "New Messages" separator shown above the first message that was unread
 /// when the conversation opened. The anchor id is snapshotted (see
-/// `newMessagesDividerID`), so it stays put for the whole visit even after
+/// `TranscriptOpening.dividerID`), so it stays put for the whole visit even after
 /// the deferred mark-as-read pass flips the underlying isRead flags.
 private struct NewMessagesDivider: View {
     var body: some View {
@@ -1643,10 +2052,11 @@ private struct NewMessagesDivider: View {
 
 /// Owns all typing and focus state so keyboard activity does not invalidate
 /// ChatDetailView's transcript, message queries, or context-menu actions.
-private struct ChatComposer: View {
+private struct ChatComposer<Attachments: View>: View {
     let contacts: [PersistedContact]
-    let deviceProfileID: String
-    let threadID: String
+    let address: ChatDraftAddress
+    private var deviceProfileID: String { address.profile }
+    private var threadID: String { address.thread }
     @Binding var draftRequest: String?
     @Binding var mentionRequest: String?
     let isSendEnabled: Bool
@@ -1658,9 +2068,43 @@ private struct ChatComposer: View {
     /// Returns whether the text was actually queued; the draft is only
     /// cleared then.
     let onSend: (String) -> Bool
+    @ViewBuilder let attachments: () -> Attachments
 
     @Environment(\.modelContext) private var modelContext
-    @State private var draft = ""
+    @Environment(\.scenePhase) private var scenePhase
+    // Swift String equality treats canonically equivalent spellings as
+    // equal, even when one costs more radio bytes. Keep that distinction
+    // through SwiftUI state updates, autosave and conflict resolution.
+    private struct DraftText: Equatable {
+        var text: String
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.text.utf8.elementsEqual(rhs.text.utf8)
+        }
+    }
+
+    @State private var currentText = DraftText(text: "")
+    private var draft: String {
+        get { currentText.text }
+        nonmutating set { currentText = DraftText(text: newValue) }
+    }
+    @State private var savedText: DraftText?
+    private var savedDraft: String? {
+        get { savedText?.text }
+        nonmutating set { savedText = newValue.map(DraftText.init) }
+    }
+    @State private var draftStorageFailed = false
+    @State private var conflict: DraftText?
+    @State private var confirmingCompression = false
+    @State private var shortening: DraftShortener?
+    @AppStorage(MeshLogStorage.siriAnalysisEnabledKey) private var analysisEnabled = false
+
+    private var compressedDraft: String? {
+        guard !threadID.hasPrefix("room:"), isSendEnabled else { return nil }
+        let source = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let wire = ChatCompression.smallerWireText(source),
+              wire.utf8.count <= effectiveMaxTextBytes else { return nil }
+        return wire
+    }
     /// Bumped on each successful send so the send button bounces.
     @State private var sentCount = 0
     @State private var requestedFocus = false
@@ -1675,8 +2119,124 @@ private struct ChatComposer: View {
     @ScaledMetric(relativeTo: .body) private var macComposerHeight: CGFloat = 34
     #endif
 
-    var body: some View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var comparingDrafts = false
+    @State private var changedAgain = false
+
+    private func resolveDraft(useSaved: Bool, expected: String) {
+        do {
+            if useSaved {
+                let latest = try address.load(in: modelContext.container)
+                savedDraft = latest
+                draft = latest
+                conflict = nil
+                draftStorageFailed = false
+            } else if try !saveDraft(draft, replacing: expected) {
+                changedAgain = true
+                return
+            }
+            comparingDrafts = false
+            changedAgain = false
+        } catch {
+            draftStorageFailed = true
+        }
+    }
+
+    @ViewBuilder private func draftChoices(_ saved: String) -> some View {
+        Button("Use Saved") { resolveDraft(useSaved: true, expected: saved) }
+            .accessibilityHint("Discards your edits and loads the latest saved draft.")
+        Button(draft.isEmpty ? "Clear Saved" : "Keep Mine") {
+            resolveDraft(useSaved: false, expected: saved)
+        }
+        .accessibilityHint(draft.isEmpty
+            ? Text("Deletes the saved draft.")
+            : Text("Replaces the saved draft with your edits."))
+    }
+
+    @ViewBuilder private func conflictStatus() -> some View {
+        if draftStorageFailed {
+            Text("Couldn’t access the saved draft. Try again.")
+        } else if changedAgain {
+            Text("The saved draft changed again. Review the new version.")
+                .foregroundStyle(Color.accessibleError)
+        }
+    }
+
+    private func conflictNotice(_ saved: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            Text("Draft conflict").bold().accessibilityAddTraits(.isHeader)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Compare Drafts…") { comparingDrafts = true }
+                .fixedSize(horizontal: false, vertical: true)
+                .keyboardShortcut("j", modifiers: [.command, .shift])
+                .accessibilityHint("The saved draft changed. Review both versions before choosing.")
+            if !typeSize.isAccessibilitySize {
+                Text(verbatim: saved.isEmpty ? String(localized: "Saved draft was cleared.") : saved)
+                    .lineLimit(3)
+                    .accessibilityLabel(Text("Saved draft"))
+                    .accessibilityValue(Text(verbatim: saved.isEmpty ? String(localized: "Empty") : saved))
+                ViewThatFits(in: .horizontal) {
+                    HStack { draftChoices(saved) }
+                    VStack(alignment: .leading) { draftChoices(saved) }
+                }
+            }
+            conflictStatus()
+        }
+        .font(.caption)
+    }
+
+    @ViewBuilder private var messageField: some View {
+        #if os(macOS)
+        // Fills the row, like the field in Messages; it was a small
+        // bordered box squeezed between the buttons.
+        MacChatComposer(text: $currentText.text, onSend: submit)
+            .frame(maxWidth: .infinity)
+            .frame(height: macComposerHeight)
+            .overlay(alignment: .leading) {
+                if draft.isEmpty {
+                    Text("Message")
+                        .foregroundStyle(.tertiary)
+                        // textContainerInset (7) + line fragment padding (5).
+                        .padding(.leading, 12)
+                        .allowsHitTesting(false)
+                }
+            }
+        #else
+        ChatMessageTextField(text: $currentText.text, requestFocus: $requestedFocus, onSend: submit)
+        #endif
+    }
+
+    private var byteCounter: some View {
+        Text("\(MeshMessageLimits.byteCount(for: draft))/\(effectiveMaxTextBytes)")
+            .font(.caption2)
+            .monospacedDigit()
+            .foregroundStyle(isOverLimit ? Color.accessibleError : Color.secondary)
+            .accessibilityLabel(
+                "\(MeshMessageLimits.byteCount(for: draft)) of \(effectiveMaxTextBytes) bytes used"
+            )
+    }
+
+    var body: some View {
+        HStack {
+            if !typeSize.isAccessibilitySize { attachments() }
+            composer
+        }
+        .accessibilityElement(children: .contain)
+    }
+
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let saved = conflict?.text {
+                conflictNotice(saved)
+            } else if draftStorageFailed {
+                HStack {
+                    Label("Couldn’t access the saved draft.", systemImage: "exclamationmark.triangle")
+                    Spacer()
+                    Button("Retry") { persistDraft() }
+                        .accessibilityHint("Tries to save the current draft again.")
+                }
+                .font(.caption)
+            }
             if !mentionSuggestions.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1688,6 +2248,14 @@ private struct ChatComposer: View {
                     }
                     .padding(.top, 6)
                 }
+            }
+            if typeSize.isAccessibilitySize {
+                HStack {
+                    attachments().dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                    Spacer(minLength: 0)
+                    byteCounter
+                }
+                messageField.modifier(ComposerFieldBackground())
             }
             HStack {
                 Menu {
@@ -1713,19 +2281,8 @@ private struct ChatComposer: View {
                     .foregroundStyle(.red)
                     .accessibilityLabel("Send MECP emergency report")
                 }
-                #if os(macOS)
-                MacChatComposer(text: $draft, onSend: submit)
-                    .frame(height: macComposerHeight)
-                #else
-                ChatMessageTextField(text: $draft, requestFocus: $requestedFocus, onSend: submit)
-                #endif
-                Text("\(MeshMessageLimits.byteCount(for: draft))/\(effectiveMaxTextBytes)")
-                    .font(.caption2)
-                    .monospacedDigit()
-                    .foregroundStyle(isOverLimit ? Color.accessibleError : Color.secondary)
-                    .accessibilityLabel(
-                        "\(MeshMessageLimits.byteCount(for: draft)) of \(effectiveMaxTextBytes) bytes used"
-                    )
+                if !typeSize.isAccessibilitySize { messageField }
+                if typeSize.isAccessibilitySize { Spacer(minLength: 0) } else { byteCounter }
                 Button { _ = submit() } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                         .symbolEffect(.bounce, value: sentCount)
@@ -1740,36 +2297,97 @@ private struct ChatComposer: View {
                 }
             }
             .modifier(ComposerFieldBackground())
-            if isOverLimit {
+            if analysisEnabled && !draft.isEmpty {
+                Button {
+                    guard let request = DraftShortener(draft: draft, address: address, limit: effectiveMaxTextBytes) else {
+                        ActionToastCenter.shared.show("Use a plain text draft of up to 1,024 bytes.")
+                        return
+                    }
+                    shortening = request
+                } label: {
+                    Label {
+                        Text("Shorten Draft…")
+                    } icon: {
+                        if !typeSize.isAccessibilitySize { Image(systemName: "wand.and.stars") }
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .font(.caption)
+                .keyboardShortcut("l", modifiers: [.command, .shift])
+                .accessibilityHint("Reviews a shorter version without sending.")
+            }
+            if let compressedDraft {
+                let originalSize = draft.trimmingCharacters(in: .whitespacesAndNewlines).utf8.count
+                Button("Send compressed (\(originalSize) → \(compressedDraft.utf8.count) bytes)…") {
+                    confirmingCompression = true
+                }
+                .font(.caption)
+                .confirmationDialog("Send compressed text?", isPresented: $confirmingCompression, titleVisibility: .visible) {
+                    Button("Send Compressed") {
+                        guard self.compressedDraft == compressedDraft, onSend(compressedDraft) else { return }
+                        draft = ""
+                        persistDraft()
+                        sentCount += 1
+                    }
+                } message: {
+                    Text("Use only with compatible peers. Other apps, notifications and automations may see encoded text. Compression does not provide privacy.")
+                }
+            }
+            if isOverLimit && compressedDraft == nil {
                 Text("Message is too long to send over the mesh — trim it by \(MeshMessageLimits.byteCount(for: draft) - effectiveMaxTextBytes) bytes.")
                     .font(.caption2)
                     .foregroundStyle(Color.accessibleError)
             }
+        }
+        .sheet(isPresented: $comparingDrafts) {
+            if let saved = conflict?.text {
+                DraftComparisonView(local: draft, saved: saved) {
+                    conflictStatus()
+                    draftChoices(saved)
+                }
+                .dynamicTypeSize(typeSize)
+            }
+        }
+        .sheet(item: $shortening) { request in
+            ShortenDraftView(request: request) { proposal in
+                guard let replacement = request.accepted(proposal, draft: draft, address: address,
+                    limit: effectiveMaxTextBytes, enabled: MeshLogAnalysisService.isEnabled) else { return false }
+                guard let savedDraft, conflict == nil else { return false }
+                guard try saveDraft(replacement, replacing: savedDraft) else { return false }
+                draft = replacement
+                return true
+            }
+            .dynamicTypeSize(typeSize)
+        }
+        .onAppear { restoreDraft() }
+        .task(id: currentText) {
+            if let savedDraft, draft.utf8.elementsEqual(savedDraft.utf8) { return }
+            if !draft.isEmpty {
+                do { try await Task.sleep(for: .milliseconds(350)) }
+                catch { return }
+            }
+            guard !Task.isCancelled else { return }
+            persistDraft()
+        }
+        .onDisappear { persistDraft() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { persistDraft() }
         }
         .sheet(isPresented: $showingCannedMessagesManager) {
             CannedMessagesManageView()
         }
         .sheet(isPresented: $showingMECPReportSheet) {
             SendMECPReportView(maxBytes: effectiveMaxTextBytes) { report in
-                // Routed through the same submit path as an ordinary typed
-                // message so it gets the same checks. Whatever the user had
-                // already typed is kept: restored if the report isn't sent,
-                // and put back after it is.
-                let previousDraft = draft
-                draft = report.encoded
-                let sent = submit()
-                draft = previousDraft
-                return sent
+                // A report must never replace or clear an unrelated saved draft.
+                queueText(report.encoded)
             }
         }
         .sheet(isPresented: $showingScheduleSheet) {
             ScheduleMessageSheet(text: draft) { scheduledAt in
-                modelContext.insert(ScheduledMessage(
-                    deviceProfileID: deviceProfileID, threadID: threadID,
-                    text: draft, scheduledAt: scheduledAt
-                ))
-                try? modelContext.save()
-                draft = ""
+                try ScheduledMessageQueue(container: modelContext.container).enqueue(
+                    draft: &draft, profile: deviceProfileID, threadID: threadID, at: scheduledAt
+                )
+                persistDraft()
                 ActionToastCenter.shared.show("Message scheduled")
             }
         }
@@ -1780,10 +2398,13 @@ private struct ChatComposer: View {
             requestedFocus = true
         }
         .onChange(of: mentionRequest) { _, name in
-            guard let name else { return }
-            let prefix = "@[\(name)] "
-            if !draft.hasPrefix(prefix) { draft = prefix + draft }
+            guard let prefix = name else { return }
             mentionRequest = nil
+            guard let updated = QuotedReply.inserting(prefix, into: draft, limit: effectiveMaxTextBytes) else {
+                ActionToastCenter.shared.show("Reply exceeds the radio limit. Your draft is unchanged.")
+                return
+            }
+            draft = updated
             requestedFocus = true
         }
     }
@@ -1822,12 +2443,59 @@ private struct ChatComposer: View {
 
     @discardableResult
     private func submit() -> Bool {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty, isSendEnabled, MeshMessageLimits.byteCount(for: text) <= effectiveMaxTextBytes else { return false }
-        guard onSend(text) else { return false }
+        guard queueText(draft) else { return false }
         draft = ""
+        persistDraft()
+        return true
+    }
+
+    private func queueText(_ input: String) -> Bool {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, isSendEnabled, MeshMessageLimits.byteCount(for: text) <= effectiveMaxTextBytes,
+              onSend(text) else { return false }
         sentCount += 1
         return true
+    }
+
+    private func restoreDraft() {
+        guard savedDraft == nil else { return }
+        do {
+            let restored = try address.load(in: modelContext.container)
+            savedDraft = restored
+            if draft.isEmpty { draft = restored }
+            draftStorageFailed = false
+        } catch {
+            draftStorageFailed = true
+        }
+    }
+
+    private func persistDraft() {
+        if savedDraft == nil { restoreDraft() }
+        guard let savedDraft, conflict == nil else { return }
+        guard !draft.utf8.elementsEqual(savedDraft.utf8) else {
+            if draftStorageFailed { draftStorageFailed = false }
+            return
+        }
+        do {
+            try saveDraft(draft, replacing: savedDraft)
+        } catch {
+            draftStorageFailed = true
+        }
+    }
+
+    @discardableResult
+    private func saveDraft(_ text: String, replacing expected: String) throws -> Bool {
+        do {
+            try address.save(text, in: modelContext.container, replacing: expected)
+            savedDraft = text
+            conflict = nil
+            draftStorageFailed = false
+            return true
+        } catch ChatDraftAddress.DraftError.changed(let current) {
+            conflict = DraftText(text: current)
+            draftStorageFailed = false
+            return false
+        }
     }
 }
 
@@ -1836,6 +2504,7 @@ private struct ChatComposer: View {
 /// ChatDetailView, tapping the composer invalidated the entire message
 /// timeline before UIKit could present the keyboard.
 private struct ChatMessageTextField: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var text: String
     @Binding var requestFocus: Bool
     let onSend: () -> Bool
@@ -1844,8 +2513,9 @@ private struct ChatMessageTextField: View {
     var body: some View {
         TextField("Message", text: $text, axis: .vertical)
             .modifier(ComposerTextFieldStyle())
-            .lineLimit(1...5)
+            .lineLimit(typeSize.isAccessibilitySize ? 1...2 : 1...5)
             .focused($isFocused)
+            .accessibilityLabel("Message")
             .onChange(of: requestFocus) { _, shouldFocus in
                 guard shouldFocus else { return }
                 isFocused = true
@@ -1871,6 +2541,7 @@ private struct MacChatComposer: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSScrollView {
         let textView = ReturnSendingTextView()
+        textView.setAccessibilityLabel(String(localized: "Message"))
         textView.delegate = context.coordinator
         textView.onSend = onSend
         textView.isRichText = false
@@ -1885,7 +2556,15 @@ private struct MacChatComposer: NSViewRepresentable {
         textView.textContainer?.widthTracksTextView = true
 
         let scrollView = NSScrollView()
-        scrollView.borderType = .lineBorder
+        // On macOS 26 it sits inside the composer's rounded glass field,
+        // so it draws no box of its own; earlier systems have no such field
+        // and keep the bezel.
+        if #available(macOS 26, *) {
+            scrollView.borderType = .noBorder
+            scrollView.drawsBackground = false
+        } else {
+            scrollView.borderType = .bezelBorder
+        }
         scrollView.hasVerticalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.documentView = textView
@@ -1898,7 +2577,7 @@ private struct MacChatComposer: NSViewRepresentable {
         // reuse this NSView for a different conversation, and a send
         // closure captured once kept posting into the first chat opened.
         textView.onSend = onSend
-        if textView.string != text {
+        if !textView.string.utf8.elementsEqual(text.utf8) {
             textView.string = text
         }
     }
@@ -1917,13 +2596,20 @@ private struct MacChatComposer: NSViewRepresentable {
     }
 }
 
-private final class ReturnSendingTextView: NSTextView {
+final class ReturnSendingTextView: NSTextView {
     var onSend: (() -> Bool)?
 
     override func keyDown(with event: NSEvent) {
         let isReturn = event.keyCode == 36 || event.keyCode == 76
         let hasModifier = event.modifierFlags.intersection([.shift, .control, .option, .command]).isEmpty == false
         if isReturn && !hasModifier {
+            // Let the input method handle candidate confirmation. The same
+            // physical press may keep repeating after marked text clears.
+            if hasMarkedText() {
+                super.keyDown(with: event)
+                return
+            }
+            guard !event.isARepeat else { return }
             // Clear immediately on success so rapid typing after send doesn't
             // race SwiftUI's deferred updateNSView. On a rejected send (over
             // the limit, posting not allowed, not connected) the text stays,
@@ -1967,3 +2653,74 @@ private struct ComposerTextFieldStyle: ViewModifier {
     }
 }
 #endif
+
+/// Keep picker state scoped to a single channel and prepare the bytes once.
+private struct ChannelPhotoButton: View {
+    let channel: PersistedChannel
+    let connection: DeviceConnection
+    let messaging: MessagingCenter
+    @Environment(\.modelContext) private var context
+    @State private var item: PhotosPickerItem?
+    @State private var draft: Draft?
+
+    private struct Draft: Identifiable {
+        let id = UUID()
+        let channelIndex: UInt8
+        let fingerprint: Data
+        let session: MeshCoreSession
+        let jpeg: Data
+        let summary: String
+    }
+
+    var body: some View {
+        let loading = item != nil
+        PhotosPicker(selection: $item, matching: .images) {
+            if loading { ProgressView() } else { Image(systemName: "photo") }
+        }
+        .accessibilityLabel("Attach photo")
+        .disabled(connection.state != .connected || item != nil)
+        .task(id: item) {
+            guard let item else { return }
+            defer { if !Task.isCancelled { self.item = nil } }
+            let index = channel.index
+            let profile = connection.profileID
+            guard let session = connection.currentSession,
+                  let fingerprint = ChannelDestination.current(in: context, profile: profile, index: index) else {
+                ActionToastCenter.shared.show("Reconnect and refresh the channel before attaching a photo.")
+                return
+            }
+            let input = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled else { return }
+            let jpeg = await Task.detached(priority: .userInitiated) {
+                input.flatMap { ImageTransferService.prepareJPEG(from: $0) }
+            }.value
+            guard !Task.isCancelled, connection.currentSession === session else { return }
+            guard let jpeg, let plan = MediaAirtime.photo(bytes: jpeg.count) else {
+                ActionToastCenter.shared.show("Could not prepare this photo. Try another image.")
+                return
+            }
+            var summary = "\(jpeg.count.formatted()) bytes · \(plan.packets) packets"
+            if let radio = connection.selfInfo,
+               let seconds = plan.seconds(bandwidthKHz: radio.radioBandwidth, sf: Int(radio.radioSpreadingFactor),
+                                          codingRate: Int(radio.radioCodingRate)) {
+                summary += " · at least \(seconds.formatted(.number.precision(.fractionLength(1)))) s of airtime"
+            }
+            draft = Draft(channelIndex: index, fingerprint: fingerprint, session: session, jpeg: jpeg, summary: summary)
+        }
+        .alert("Send photo to \(channel.name)?", isPresented: Binding(
+            get: { draft != nil }, set: { if !$0 { draft = nil } }
+        ), presenting: draft) { photo in
+            Button("Send Photo") {
+                guard connection.state == .connected, connection.currentSession === photo.session,
+                      channel.index == photo.channelIndex,
+                      messaging.sendImage(photo.jpeg, toChannel: photo.channelIndex, expected: photo.fingerprint) != nil else {
+                    ActionToastCenter.shared.show("Photo not queued. Check the radio and channel, then try again.")
+                    return
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { photo in
+            Text("\(photo.summary)\n\nSwiftMesh only. Everyone on this channel receives the transfer. Missing packets prevent display. Mesh overhead and relays add airtime.")
+        }
+    }
+}

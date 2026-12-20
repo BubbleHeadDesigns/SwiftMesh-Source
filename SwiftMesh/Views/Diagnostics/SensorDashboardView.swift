@@ -104,6 +104,11 @@ struct SensorDashboardView: View {
             }
         }
         .navigationTitle("Sensor Dashboard")
+        .onChange(of: connection.currentSession.map(ObjectIdentifier.init)) {
+            readings.removeAll()
+            refreshedAt.removeAll()
+            failures.removeAll()
+        }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
@@ -115,6 +120,7 @@ struct SensorDashboardView: View {
             }
             ToolbarItem(placement: .secondaryAction) {
                 Button("Choose Nodes", systemImage: "checklist") { showingPicker = true }
+                    .disabled(refreshingKey != nil)
             }
         }
         .sheet(isPresented: $showingPicker) {
@@ -163,27 +169,42 @@ struct SensorDashboardView: View {
             } else if let failure = failures[contact.publicKeyHex] {
                 Text(failure).font(.caption).foregroundStyle(Color.accessibleError).lineLimit(2)
             } else if let date = refreshedAt[contact.publicKeyHex] {
-                Text(date, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+                Text(date, style: .relative).font(.caption).foregroundStyle(.secondary)
             }
         }
     }
 
     private func refreshAll() async {
-        guard let session = connection.currentSession else { return }
+        guard refreshingKey == nil, let session = connection.currentSession else { return }
+        defer { refreshingKey = nil }
         for contact in selectedContacts {
+            guard !Task.isCancelled, connection.currentSession === session else { return }
             let key = contact.publicKeyHex
-            guard let publicKey = Data(hexString: key) else { continue }
+            readings[key] = nil
+            refreshedAt[key] = nil
+            guard let publicKey = Data(hexString: key), publicKey.count == 32 else {
+                failures[key] = "Invalid node key"
+                continue
+            }
             refreshingKey = key
             do {
-                let response = try await session.requestTelemetry(from: publicKey)
-                readings[key] = response.dataPoints
-                refreshedAt[key] = .now
+                let response = try await RouteObservation.query(connection, session, contact) {
+                    try await session.requestTelemetry(from: publicKey, evidence: $0)
+                }
+                guard connection.currentSession === session, !Task.isCancelled else { return }
+                let points = response.dataPoints
+                guard !points.isEmpty else {
+                    failures[key] = "No readings"
+                    continue
+                }
+                readings[key] = points
+                refreshedAt[key] = response.timestamp ?? .now
                 failures[key] = nil
             } catch {
+                guard connection.currentSession === session, !Task.isCancelled else { return }
                 failures[key] = "No answer"
             }
         }
-        refreshingKey = nil
     }
 }
 

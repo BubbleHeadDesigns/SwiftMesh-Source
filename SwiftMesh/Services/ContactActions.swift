@@ -69,6 +69,7 @@ enum ContactActions {
         }
         do {
             try await session.removeContact(publicKey: key)
+            RouteHistory.shared.clear(profile: contact.deviceProfileID, contact: key)
             modelContext.delete(contact)
             try? modelContext.save()
             return nil

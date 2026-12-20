@@ -96,6 +96,20 @@ enum BLECentralError: Error {
     case connectTimedOut
 }
 
+/// CoreBluetooth may deliver restoration before or after profile loading.
+/// A loaded store with no selected Bluetooth radio must decline every link.
+enum BLERestorationPolicy {
+    case awaitingProfiles
+    case selected(UUID?)
+
+    func accepts(_ id: UUID) -> Bool {
+        switch self {
+        case .awaitingProfiles: true
+        case .selected(let target): target == id
+        }
+    }
+}
+
 /// App-wide CoreBluetooth coordinator: owns the single `CBCentralManager`,
 /// scanning, and the connect/discover-services/discover-characteristics
 /// dance for every peripheral. `BLETransport` (an `actor`, to satisfy
@@ -126,6 +140,7 @@ public final class BLECentral: NSObject {
     /// range. The app's own backoff timers cannot do this: they do not run
     /// while suspended.
     private var keepAlive: Set<UUID> = []
+    private var restorationPolicy = BLERestorationPolicy.awaitingProfiles
     /// Disconnects this app asked for itself; `didDisconnectPeripheral` must
     /// not treat these as a link loss.
     private var locallyCancelled: Set<UUID> = []
@@ -190,6 +205,10 @@ public final class BLECentral: NSObject {
 
     // MARK: - Keep-alive
 
+    func removeLinkHandler(for id: UUID) {
+        linkHandlers.removeValue(forKey: id)
+    }
+
     func setLinkHandler(for id: UUID, _ handler: @escaping @MainActor () -> Void) {
         linkHandlers[id] = handler
         // A link restored by `willRestoreState` before this handler existed
@@ -200,10 +219,22 @@ public final class BLECentral: NSObject {
         }
     }
 
+    func finishRestoration(keeping target: UUID?) {
+        restorationPolicy = .selected(target)
+        for id in keepAlive where !restorationPolicy.accepts(id) {
+            stopKeepingAlive(id)
+        }
+    }
+
     /// The user (or a device switch) asked for this node to be disconnected:
     /// stop auto-reconnecting and cancel any outstanding pending connect.
     func stopKeepingAlive(_ id: UUID) {
+        if case let .selected(target) = restorationPolicy, target == id {
+            restorationPolicy = .selected(nil)
+        }
         keepAlive.remove(id)
+        pendingConnects.removeValue(forKey: id)?.resume(throwing: CancellationError())
+        connections.removeValue(forKey: id)?.finish()
         let known = peripherals[id] ?? central?.retrievePeripherals(withIdentifiers: [id]).first
         guard let known else { return }
         if known.state == .connected { locallyCancelled.insert(id) }
@@ -288,6 +319,8 @@ public final class BLECentral: NSObject {
         defer { timeoutTask.cancel() }
         return try await withCheckedThrowingContinuation { continuation in
             pendingConnects[id] = continuation
+            // A background subscription may already be in progress.
+            if connections[id] != nil { return }
             // Apple recommends both notify options for any app that needs
             // reliable connect/disconnect delivery while backgrounded —
             // reported live: this connection was dropping when the screen
@@ -379,38 +412,27 @@ extension BLECentral: CBCentralManagerDelegate {
         for peripheral in restoredPeripherals {
             Task { @MainActor in
                 let id = peripheral.identifier
+                // A manual connect after launch already owns its peripheral.
+                guard !self.keepAlive.contains(id) else { return }
+                guard self.restorationPolicy.accepts(id) else {
+                    self.central?.cancelPeripheralConnection(peripheral)
+                    return
+                }
                 peripheral.delegate = self
                 self.peripherals[id] = peripheral
                 self.keepAlive.insert(id)
                 bleLog("willRestoreState: reclaimed \(peripheral.name ?? id.uuidString), state=\(peripheral.state.rawValue)")
 
-                // If the system kept the link fully connected AND still has
-                // our service/characteristics cached, rebuild a working
-                // PeripheralConnection directly — `didConnect` will NOT
-                // fire again for a peripheral that was already connected
-                // before restoration, so nothing else in this file would
-                // ever notice this link is actually usable otherwise. If
-                // it's not fully connected, or the characteristics weren't
-                // cached, the existing didConnect/didDiscoverServices path
-                // handles it normally once CoreBluetooth finishes
-                // reconnecting on its own.
-                guard peripheral.state == .connected,
-                      let service = peripheral.services?.first(where: { $0.uuid == MeshCoreBLE.serviceUUID }),
-                      let writeCharacteristic = service.characteristics?.first(where: { $0.uuid == MeshCoreBLE.writeCharacteristicUUID }),
-                      let notifyCharacteristic = service.characteristics?.first(where: { $0.uuid == MeshCoreBLE.notifyCharacteristicUUID })
-                else { return }
-                let supportsWriteWithoutResponse = writeCharacteristic.properties.contains(.writeWithoutResponse)
-                let connection = PeripheralConnection(
-                    peripheral: peripheral,
-                    writeCharacteristic: writeCharacteristic,
-                    notifyCharacteristic: notifyCharacteristic,
-                    supportsWriteWithoutResponse: supportsWriteWithoutResponse
-                )
-                self.connections[id] = connection
-                // Notification state doesn't survive restoration reliably —
-                // re-assert it rather than trust characteristic.isNotifying.
-                peripheral.setNotifyValue(true, for: notifyCharacteristic)
-                self.linkHandlers[id]?()
+                // Already connected restorations get no new didConnect.
+                guard peripheral.state == .connected else { return }
+                guard let service = peripheral.services?.first(where: { $0.uuid == MeshCoreBLE.serviceUUID }),
+                      let write = service.characteristics?.first(where: { $0.uuid == MeshCoreBLE.writeCharacteristicUUID }),
+                      let notify = service.characteristics?.first(where: { $0.uuid == MeshCoreBLE.notifyCharacteristicUUID })
+                else {
+                    peripheral.discoverServices([MeshCoreBLE.serviceUUID])
+                    return
+                }
+                self.subscribe(peripheral, write: write, notify: notify)
             }
         }
     }
@@ -528,31 +550,44 @@ extension BLECentral: CBPeripheralDelegate {
         }
         bleLog("connected; services discovered. MTU withResponse=\(peripheral.maximumWriteValueLength(for: .withResponse)) withoutResponse=\(peripheral.maximumWriteValueLength(for: .withoutResponse)) writeProps=\(writeCharacteristic.properties.rawValue) notifyProps=\(notifyCharacteristic.properties.rawValue)")
 
-        let supportsWriteWithoutResponse = writeCharacteristic.properties.contains(.writeWithoutResponse)
-
-        // Synchronous (this delegate runs on the main queue) and before
-        // notifications are enabled: `didUpdateValueFor` now delivers frames
-        // synchronously, so the connection must already be registered or the
-        // node's first frames would find no connection and be dropped.
         MainActor.assumeIsolated {
-            let connection = PeripheralConnection(
-                peripheral: peripheral,
-                writeCharacteristic: writeCharacteristic,
-                notifyCharacteristic: notifyCharacteristic,
-                supportsWriteWithoutResponse: supportsWriteWithoutResponse
-            )
-            if let previous = self.connections[peripheral.identifier], previous !== connection {
-                previous.finish()
-            }
-            self.connections[peripheral.identifier] = connection
-            peripheral.setNotifyValue(true, for: notifyCharacteristic)
-            if let waiting = self.pendingConnects.removeValue(forKey: peripheral.identifier) {
-                waiting.resume(returning: connection)
+            subscribe(peripheral, write: writeCharacteristic, notify: notifyCharacteristic)
+        }
+    }
+
+    // Register before enabling notifications to buffer early frames, but
+    // only release appStart once CoreBluetooth confirms the reply channel.
+    private func subscribe(_ peripheral: CBPeripheral, write: CBCharacteristic, notify: CBCharacteristic) {
+        let id = peripheral.identifier
+        guard keepAlive.contains(id), peripherals[id] === peripheral, connections[id] == nil else { return }
+        let link = PeripheralConnection(peripheral: peripheral, writeCharacteristic: write,
+                                        notifyCharacteristic: notify,
+                                        supportsWriteWithoutResponse: write.properties.contains(.writeWithoutResponse))
+        connections[id] = link
+        peripheral.setNotifyValue(true, for: notify)
+        Task { [weak self, weak link] in
+            try? await Task.sleep(for: .seconds(15))
+            guard let self, let link, self.connections[id] === link, !link.isReady else { return }
+            self.subscriptionChanged(link, enabled: false, error: BLECentralError.connectTimedOut)
+        }
+    }
+
+    private func subscriptionChanged(_ link: PeripheralConnection, enabled: Bool, error: Error?) {
+        let id = link.peripheral.identifier
+        switch link.notificationState.update(enabled: enabled, failed: error != nil) {
+        case .ignore: return
+        case .reject:
+            let failure = error ?? MeshTransportError.notConnected
+            bleLog("BLE subscription failed type=\(type(of: failure)) code=\((failure as NSError).code)")
+            connections.removeValue(forKey: id)?.finish()
+            pendingConnects.removeValue(forKey: id)?.resume(throwing: failure)
+            central?.cancelPeripheralConnection(link.peripheral)
+        case .publish:
+            bleLog("BLE notifications confirmed, waitingSession=\(pendingConnects[id] != nil)")
+            if let waiting = pendingConnects.removeValue(forKey: id) {
+                waiting.resume(returning: link)
             } else {
-                // Nobody was waiting: this is a pending reconnect finishing
-                // (possibly while the app was in the background).
-                bleLog("link restored for \(peripheral.name ?? peripheral.identifier.uuidString) with no attempt waiting")
-                self.linkHandlers[peripheral.identifier]?()
+                linkHandlers[id]?()
             }
         }
     }
@@ -580,11 +615,11 @@ extension BLECentral: CBPeripheralDelegate {
         didUpdateNotificationStateFor characteristic: CBCharacteristic,
         error: Error?
     ) {
-        // Never observed before this: an "insufficient authentication /
-        // encryption" error here would mean the node wants a bonded (PIN-
-        // paired) central, and would explain a link that connects, answers
-        // a few reads, then gets dropped by the peripheral.
-        bleLog("didUpdateNotificationState isNotifying=\(characteristic.isNotifying) error=\(error.map { "\($0)" } ?? "nil")")
+        MainActor.assumeIsolated {
+            guard let link = connections[peripheral.identifier], link.peripheral === peripheral,
+                  link.notifyCharacteristic === characteristic else { return }
+            subscriptionChanged(link, enabled: characteristic.isNotifying, error: error)
+        }
     }
 
     public nonisolated func peripheral(
@@ -606,6 +641,22 @@ extension BLECentral: CBPeripheralDelegate {
         Task { @MainActor in
             self.pendingConnects.removeValue(forKey: id)?.resume(throwing: error)
         }
+    }
+}
+
+enum BLENotificationState {
+    case waiting, ready, closed
+    enum Action { case ignore, publish, reject }
+
+    mutating func update(enabled: Bool, failed: Bool) -> Action {
+        guard self != .closed else { return .ignore }
+        guard enabled, !failed else {
+            self = .closed
+            return .reject
+        }
+        guard self == .waiting else { return .ignore }
+        self = .ready
+        return .publish
     }
 }
 
@@ -642,7 +693,8 @@ final class PeripheralConnection {
     private var pendingWrites: [CheckedContinuation<Void, Error>] = []
     /// Acknowledgements still owed to a previous owner's writes; see `handOff()`.
     private var acksToIgnore = 0
-    private(set) var isReady = true
+    fileprivate var notificationState = BLENotificationState.waiting
+    var isReady: Bool { notificationState == .ready }
 
     init(
         peripheral: CBPeripheral,
@@ -670,6 +722,7 @@ final class PeripheralConnection {
         // through whichever connection is registered by then - the fresh one.
         // Swallow those acks there so they don't complete the new owner's
         // writes early.
+        fresh.notificationState = notificationState
         fresh.acksToIgnore = pendingWrites.count
         finish()
         return fresh
@@ -680,7 +733,7 @@ final class PeripheralConnection {
     }
 
     func finish() {
-        isReady = false
+        notificationState = .closed
         continuation.finish()
         let stillPending = pendingWrites
         pendingWrites.removeAll()

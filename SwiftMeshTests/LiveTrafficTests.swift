@@ -5,6 +5,7 @@
 
 import Testing
 import Foundation
+import CoreGraphics
 import MeshCore
 @testable import SwiftMesh
 
@@ -129,5 +130,170 @@ struct LiveTrafficTests {
         let flights = LiveTraffic.flights(packets: packets, after: now.addingTimeInterval(-10), receiver: receiver, locate: locate)
         #expect(flights.map(\.points) == [[repeaterA, repeaterB, receiver], [repeaterB, receiver]])
         #expect(flights.map(\.kind) == [.advert, .message])
+    }
+
+    @Test("The dot reveals only the traveled portion and keeps previous hops")
+    func progressiveTrace() {
+        let points = [CGPoint.zero, CGPoint(x: 100, y: 0), CGPoint(x: 100, y: 80)]
+        let step = LiveTraffic.hopDuration
+        for (elapsed, expected) in [(0.0, points[0]), (step / 2, CGPoint(x: 50, y: 0)),
+                                    (step, points[1]), (1.5 * step, CGPoint(x: 100, y: 40)),
+                                    (2 * step + 0.2, points[2])] {
+            let frame = TrafficPacketAnimator.trace(points: points, elapsed: elapsed)
+            #expect(abs(frame.position.x - expected.x) < 0.001)
+            #expect(abs(frame.position.y - expected.y) < 0.001)
+            #expect(frame.path.currentPoint == frame.position)
+            #expect(frame.path.boundingBoxOfPath.maxX <= expected.x + 0.001)
+            #expect(frame.path.boundingBoxOfPath.maxY <= expected.y + 0.001)
+            #expect(frame.path.boundingBoxOfPath.minX == 0)
+        }
+    }
+
+    @Test("Local and observer packets never draw a line ahead of an animated trace")
+    func traceOnly() {
+        for observer in [false, true] {
+            for age in [0.0, 0.4, 1.2, 1.7, 2.1] {
+                var display = LiveTraffic.Display()
+                display.add(packets: [packet(path: [0xAA, 0xBB], age: age)], now: now,
+                            receiver: receiver, fade: true, reduceMotion: false, observer: observer, locate: locate)
+                #expect(display.segments.isEmpty)
+                #expect(display.flights.count == (age < 2 ? 1 : 0))
+                #expect((display.nextRefresh != nil) == (age < 2))
+            }
+        }
+    }
+
+    @Test("Retained lines appear only after arrival and expire on schedule")
+    func retainedAfterArrival() {
+        let packets = [packet(path: [0xAA, 0xBB, 0xBB])]
+        func display(at age: TimeInterval) -> LiveTraffic.Display {
+            var display = LiveTraffic.Display()
+            display.add(packets: packets, now: now.addingTimeInterval(age), receiver: receiver,
+                        fade: false, reduceMotion: false, locate: locate)
+            return display
+        }
+        let moving = display(at: 1.5)
+        #expect(moving.segments.isEmpty)
+        #expect(moving.flights.count == 1)
+        #expect(moving.nextRefresh == now.addingTimeInterval(1.6))
+        let arrived = display(at: 1.6)
+        #expect(arrived.flights.isEmpty)
+        #expect(arrived.segments.map(\.end) == [repeaterB, receiver])
+        #expect(arrived.nextRefresh == now.addingTimeInterval(LiveTraffic.retention))
+        #expect(display(at: LiveTraffic.retention).segments.isEmpty)
+    }
+
+    @Test("Reduce Motion uses only stationary lines with observer attenuation")
+    func staticTraffic() {
+        var display = LiveTraffic.Display()
+        display.add(packets: [packet(path: [0xAA])], now: now, receiver: receiver,
+                    fade: true, reduceMotion: true, observer: true, locate: locate)
+        #expect(display.flights.isEmpty)
+        #expect(display.segments.map(\.opacity) == [0.6])
+        #expect(display.nextRefresh == now.addingTimeInterval(0.5))
+    }
+
+    @Test("A long journey continues beyond ten seconds")
+    func longJourney() {
+        var display = LiveTraffic.Display()
+        let hops = Array(repeating: [UInt8(0xAA), UInt8(0xBB)], count: 7).flatMap { $0 }
+        display.add(packets: [packet(path: hops, age: 10.5)], now: now, receiver: receiver,
+                    fade: true, reduceMotion: false, locate: locate)
+        #expect(display.flights.first?.points.count == 15)
+        #expect(display.segments.isEmpty)
+    }
+
+    @Test("Faded history skips relay lookups")
+    func skipExpiredHistory() {
+        var display = LiveTraffic.Display()
+        display.add(packets: [packet(path: [0xAA], age: 60)], now: now, receiver: receiver,
+                    fade: true, reduceMotion: false) { _ in
+            Issue.record("Expired traffic should not trigger a lookup")
+            return nil
+        }
+        #expect(display.nextRefresh == nil)
+    }
+
+    @Test("Clear splits a local RX batch without losing diagnostic records")
+    func clearDuringBatch() {
+        let diagnostics = DiagnosticsService()
+        diagnostics.record(.rxLogData(packet(path: [0xAA]).data))
+        diagnostics.detach()
+        #expect(diagnostics.mapTraffic.count == 1)
+        diagnostics.record(.rxLogData(packet(path: [0xAA]).data))
+        diagnostics.clearRecentTraffic()
+        #expect(diagnostics.mapTraffic.isEmpty)
+        diagnostics.record(.rxLogData(packet(path: [0xBB]).data))
+        diagnostics.detach()
+        #expect(diagnostics.mapTraffic.map { $0.data.pathNodes } == [[0xBB]])
+        #expect(diagnostics.rxLog.count == 3)
+        #expect(diagnostics.rxPacketCount == 3)
+        #expect(diagnostics.recentTraffic.count == 2)
+    }
+
+    @Test("Clearing diagnostics discards the pending map cutoff")
+    func clearPendingDiagnostics() {
+        let diagnostics = DiagnosticsService()
+        diagnostics.record(.rxLogData(packet(path: [0xAA]).data))
+        diagnostics.clearRecentTraffic()
+        diagnostics.clearEventLog()
+        diagnostics.record(.rxLogData(packet(path: [0xBB]).data))
+        diagnostics.detach()
+        #expect(diagnostics.mapTraffic.count == 1)
+        #expect(diagnostics.rxLog.count == 1)
+    }
+}
+
+extension LiveTrafficTests {
+    @Test("Only a foreground map displaying heard nodes needs directory polling")
+    func mapDemand() {
+        let open = MapActivity(visible: true, background: false)
+        #expect(open.pollsHeardNodes(.all))
+        #expect(open.pollsHeardNodes(.heard))
+        #expect(!open.pollsHeardNodes(.contacts))
+        #expect(open.needsLocation(showOwn: true, track: false, heatmap: false))
+        #expect(!open.needsLocation(showOwn: false, track: false, heatmap: false))
+        for paused in [MapActivity(visible: true, background: true), MapActivity(visible: false, background: false)] {
+            #expect(!paused.displaying)
+            #expect(!paused.pollsHeardNodes(.all))
+            #expect(!paused.pollsHeardNodes(.heard))
+            #expect(!paused.needsLocation(showOwn: true, track: false, heatmap: false))
+            #expect(paused.needsLocation(showOwn: false, track: true, heatmap: false))
+            #expect(paused.needsLocation(showOwn: false, track: false, heatmap: true))
+        }
+    }
+}
+
+extension LiveTrafficTests {
+    @Test("Burst rendering selects only the latest 40 eligible flights before layer allocation")
+    func boundedAnimations() {
+        let flights = (0..<2000).map { i in
+            LiveTraffic.Flight(receivedAt: now.addingTimeInterval(Double(i)), replayStart: now,
+                               points: [repeaterA, receiver], kind: .message)
+        }
+        let expired = LiveTraffic.Flight(receivedAt: now, replayStart: now.addingTimeInterval(-60),
+                                         points: [repeaterA, receiver], kind: .advert)
+        let selected = TrafficPacketAnimator.launchable(flights + [expired], after: .distantPast, now: now)
+        #expect(selected == Array(flights.suffix(40)))
+        #expect(TrafficPacketAnimator.launchable(flights, after: now, now: now).isEmpty)
+    }
+
+    @Test("Diagnostic bursts flush in chunks and preserve counts across a map clear and detach")
+    func boundedDiagnostics() {
+        let diagnostics = DiagnosticsService()
+        let entry = packet(path: [0xAA]).data
+        for _ in 0..<2250 { diagnostics.record(.rxLogData(entry)) }
+        #expect(diagnostics.rxPacketCount == 2000)
+        #expect(diagnostics.recentTraffic.count == 1000)
+        diagnostics.clearRecentTraffic()
+        for _ in 0..<275 { diagnostics.record(.rxLogData(packet(path: [0xBB]).data)) }
+        diagnostics.detach()
+        #expect(diagnostics.rxPacketCount == 2525)
+        #expect(diagnostics.rxReceiveTimes.count == 2525)
+        #expect(diagnostics.eventLog.count == 500)
+        #expect(diagnostics.rxLog.count == 500)
+        #expect(diagnostics.recentTraffic.count == 525)
+        #expect(diagnostics.mapTraffic.count == 275)
+        #expect(diagnostics.mapTraffic.allSatisfy { $0.data.pathNodes == [0xBB] })
     }
 }

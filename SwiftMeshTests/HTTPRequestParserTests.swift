@@ -108,3 +108,37 @@ struct HTTPResponseTests {
     }
 }
 #endif
+
+#if os(macOS)
+import SwiftData
+
+@MainActor
+struct MonitoringMetricsTests {
+    @Test func metricsRequireOptInAndAnExplicitProfile() throws {
+        let store = try ModelContainer(for: TelemetrySample.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = store.mainContext
+        let disabled = LocalAPIServer.metricsResponse(profileID: "a", enabled: false, context: context)
+        #expect(disabled.status == 404)
+        #expect(LocalAPIServer.metricsResponse(profileID: nil, enabled: true, context: context).status == 400)
+        let empty = LocalAPIServer.metricsResponse(profileID: "a", enabled: true, context: context)
+        #expect(empty.status == 200)
+        #expect(String(decoding: empty.body, as: UTF8.self) == #"{"sampleCount24h":0}"#)
+        #expect(String(decoding: empty.encoded(), as: UTF8.self).contains("Cache-Control: no-store\r\n"))
+    }
+
+    @Test func metricsAreScopedAndExposeOnlyCountsAndAge() throws {
+        let store = try ModelContainer(for: TelemetrySample.self, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = store.mainContext
+        let now = Date.now
+        for (profile, offset) in [("a", -86400.0), ("a", -86401), ("a", -30), ("a", 1), ("b", 0)] {
+            context.insert(TelemetrySample(deviceProfileID: profile, nodeKeyPrefixHex: "private", timestamp: now.addingTimeInterval(offset),
+                                           seriesName: "Private sensor", unit: "V", value: 3.91))
+        }
+        try context.save()
+        let response = LocalAPIServer.metricsResponse(profileID: "a", enabled: true, context: context, now: now)
+        #expect(response.status == 200)
+        let values = try JSONDecoder().decode([String: Int].self, from: response.body)
+        #expect(values == ["sampleCount24h": 2, "latestSampleAgeSeconds": 30])
+    }
+}
+#endif

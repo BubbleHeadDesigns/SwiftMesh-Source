@@ -138,6 +138,7 @@ final class RepeaterAdminService {
         adminContactHex = contact.publicKeyHex
     }
 
+    weak var routeConnection: DeviceConnection?
     private var session: MeshCoreSession?
     private var replyTask: Task<Void, Never>?
     private var liveLogTask: Task<Void, Never>?
@@ -182,7 +183,8 @@ final class RepeaterAdminService {
         prepare(for: contact)
         lastLoginWasRejected = false
         do {
-            _ = try await session.sendLogin(to: key, password: password)
+            let observation = RouteObservation(routeConnection, session, contact)
+            let sent = try await session.sendLogin(to: key, password: password)
             // Only this node's reply counts. "Any login result" let a late
             // success from an earlier, timed-out login to another node mark
             // this one logged in, save the wrong password to its Keychain
@@ -214,14 +216,17 @@ final class RepeaterAdminService {
                 if contact.typeRawValue == ContactType.room.rawValue {
                     startKeepAlive(for: key)
                 }
+                await observation?.finish(success: true, sent: sent.route == 0 ? .direct : sent.route == 1 ? .flood : .unknown)
                 return true
             case .loginFailed:
+                observation?.note("Login rejected. Route history unchanged.")
                 isLoggedIn = false
                 lastLoginWasRejected = true
                 lastError = "Login rejected."
                 return false
             default:
                 isLoggedIn = false
+                await observation?.finish(success: false, sent: sent.route == 0 ? .direct : .unknown)
                 lastError = "No response from node."
                 return false
             }
@@ -297,7 +302,9 @@ final class RepeaterAdminService {
         activateLogSource(for: key)
         ensureLiveLogListening(for: key)
         do {
-            lastStatus = try await session.requestStatus(from: key, type: type)
+            lastStatus = try await RouteObservation.query(routeConnection, session, contact) {
+                try await session.requestStatus(from: key, type: type, evidence: $0)
+            }
             lastError = nil
             addLiveLog(level: "status", text: "requested status for \(contact.advertisedName)", sourcePublicKeyPrefix: key.prefix(6).hexString)
         } catch {
@@ -311,7 +318,9 @@ final class RepeaterAdminService {
         activateLogSource(for: key)
         ensureLiveLogListening(for: key)
         do {
-            lastTelemetry = try await session.requestTelemetry(from: key)
+            lastTelemetry = try await RouteObservation.query(routeConnection, session, contact) {
+                try await session.requestTelemetry(from: key, evidence: $0)
+            }
             lastError = nil
             addLiveLog(level: "telemetry", text: "requested telemetry for \(contact.advertisedName)", sourcePublicKeyPrefix: key.prefix(6).hexString)
         } catch {
@@ -425,7 +434,9 @@ final class RepeaterAdminService {
         var lastReply: StatusResponse?
         for attempt in 0..<attempts {
             let start = Date()
-            if let reply = try? await session.requestStatus(from: key, type: type) {
+            if let reply = try? await RouteObservation.query(routeConnection, session, contact, perform: {
+                try await session.requestStatus(from: key, type: type, evidence: $0)
+            }) {
                 roundTrips.append(Date().timeIntervalSince(start))
                 lastReply = reply
                 lastStatus = reply

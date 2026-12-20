@@ -17,6 +17,7 @@ struct ContactDetailView: View {
     @Environment(\.isInDetailColumn) private var isInDetailColumn
     @Environment(\.verticalSizeClass) private var verticalSizeClass
 
+    @State private var showingPaths = false
     @State private var manualPathText = ""
     @State private var showingRemoteCLI = false
     @State private var confirmingRemoteCLI = false
@@ -116,6 +117,12 @@ struct ContactDetailView: View {
                 }
             }
 
+            Section("Routing") {
+                Button("Paths", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
+                    showingPaths = true
+                }
+            }
+
             Section("Manual Path") {
                 TextField("Hex path bytes (e.g. a1b2c3)", text: $manualPathText)
                 Button("Set Path") {
@@ -168,6 +175,9 @@ struct ContactDetailView: View {
         }
         .formStyle(.grouped)
         .navigationTitle(contact.advertisedName)
+        .sheet(isPresented: $showingPaths) {
+            ContactPathsView(connection: connection, services: services, contact: contact)
+        }
         .sheet(isPresented: $showingRemoteCLI) {
             RepeaterCLIConsoleView(services: services, contact: contact, mode: .companion)
         }

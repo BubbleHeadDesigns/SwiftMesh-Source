@@ -105,6 +105,10 @@ struct MeshMapView: PlatformViewRepresentable {
     var trafficFlights: [LiveTraffic.Flight] = []
     let ownLocation: CLLocationCoordinate2D?
     let recenterRequest: UUID
+    /// Where the locate button centres: this device's position, whether or
+    /// not its marker is shown (`ownLocation` is nil with Show My Location
+    /// off, which left the button doing nothing).
+    var recenterLocation: CLLocationCoordinate2D? = nil
     let markerIcon: (PersistedContact) -> String
     let markerColor: (PersistedContact) -> Color
     let heatmapColor: (Double) -> Color
@@ -154,7 +158,7 @@ struct MeshMapView: PlatformViewRepresentable {
         return mapView
     }
 
-    private func updateMapView(_ mapView: MKMapView, coordinator: Coordinator) {
+    func updateMapView(_ mapView: MKMapView, coordinator: Coordinator) {
         // Keep the delegate's copy of this struct fresh so selection
         // callbacks and marker styling closures see current values.
         coordinator.parent = self
@@ -181,74 +185,64 @@ struct MeshMapView: PlatformViewRepresentable {
             coordinator.appliedOverlay = overlay
         }
 
-        // This update also runs for every packet (live traffic) and GPS
-        // fix, when no pin can have changed; the two pin diffs below build
-        // a signature string per contact and heard node each time, so they
-        // run only when their inputs changed. Count plus newest change
-        // plus first/last id: a contact edit bumps lastModified, an add or
-        // remove changes the count or the ends. (A node-colour setting
-        // change shows when the next contact changes, as before: the
-        // settings weren't observed here either.)
-        let newestContactChange = contacts.map(\.lastModified).max()?.timeIntervalSinceReferenceDate ?? 0
-        let contactsKey = "\(contacts.count)|\(newestContactChange)|\(contacts.first?.id ?? "")|\(contacts.last?.id ?? "")"
-        let newestHeard = heardNodes.map(\.lastHeard).max()?.timeIntervalSinceReferenceDate ?? 0
-        let heardKey = "\(heardNodes.count)|\(Int(newestHeard / 60))|\(heardNodes.first?.publicKeyHex ?? "")"
-        let pinsChanged = contactsKey != coordinator.appliedContactsKey || heardKey != coordinator.appliedHeardKey
-        coordinator.appliedContactsKey = contactsKey
-        coordinator.appliedHeardKey = heardKey
-
-        if pinsChanged {
-        // Diffed by more than just ID: an unchanged contact ID whose
-        // position, icon, or color changed since it was added is removed
-        // and re-added rather than left in place — see ContactAnnotation's
-        // `signature` doc comment for why an in-place update doesn't work.
-        let existing = mapView.annotations.compactMap { $0 as? ContactAnnotation }
-        let existingByID = Dictionary(uniqueKeysWithValues: existing.map { ($0.contactID, $0) })
-        let currentIDs = Set(contacts.map(\.id))
-        mapView.removeAnnotations(existing.filter { !currentIDs.contains($0.contactID) })
-        var toAdd: [ContactAnnotation] = []
-        for contact in contacts {
-            let icon = markerIcon(contact)
-            let color = markerColor(contact)
-            // Name included: a rename with unchanged position/icon/color
-            // used to leave the callout title stale, same underlying issue
-            // as the position/icon/color case above.
-            let signature = "\(contact.latitude),\(contact.longitude)|\(icon)|\(color)|\(contact.advertisedName)"
-            if let current = existingByID[contact.id] {
-                if current.signature != signature {
-                    mapView.removeAnnotation(current)
+        // Compare every displayed value. A sync can replace an interior
+        // contact without changing the count or latest modification date.
+        let contactsKey = contacts.map {
+            ContactPin(id: $0.id, latitude: $0.latitude, longitude: $0.longitude,
+                       icon: markerIcon($0), color: markerColor($0), name: $0.advertisedName)
+        }
+        if contactsKey != coordinator.appliedContactsKey {
+            coordinator.appliedContactsKey = contactsKey
+            // Diffed by more than just ID: an unchanged contact ID whose
+            // position, icon, or color changed since it was added is removed
+            // and re-added rather than left in place — see ContactAnnotation's
+            // `signature` doc comment for why an in-place update doesn't work.
+            let existing = mapView.annotations.compactMap { $0 as? ContactAnnotation }
+            let existingByID = Dictionary(existing.map { ($0.contactID, $0) }, uniquingKeysWith: { first, _ in first })
+            let currentIDs = Set(contacts.map(\.id))
+            mapView.removeAnnotations(existing.filter { !currentIDs.contains($0.contactID) })
+            var toAdd: [ContactAnnotation] = []
+            var seen = Set<String>()
+            for (contact, signature) in zip(contacts, contactsKey) where seen.insert(contact.id).inserted {
+                if let current = existingByID[contact.id] {
+                    if current.signature != signature {
+                        mapView.removeAnnotation(current)
+                        toAdd.append(ContactAnnotation(contact: contact, signature: signature))
+                    }
+                } else {
                     toAdd.append(ContactAnnotation(contact: contact, signature: signature))
                 }
-            } else {
-                toAdd.append(ContactAnnotation(contact: contact, signature: signature))
             }
-        }
-        if !toAdd.isEmpty {
-            mapView.addAnnotations(toAdd)
+            if !toAdd.isEmpty {
+                mapView.addAnnotations(toAdd)
+            }
+
         }
 
-        // Heard-only nodes: same remove/re-add-on-change approach.
-        let existingHeard = mapView.annotations.compactMap { $0 as? HeardNodeAnnotation }
-        let existingHeardByKey = Dictionary(existingHeard.map { ($0.keyHex, $0) }, uniquingKeysWith: { first, _ in first })
-        let currentHeardKeys = Set(heardNodes.map(\.publicKeyHex))
-        mapView.removeAnnotations(existingHeard.filter { !currentHeardKeys.contains($0.keyHex) })
-        var heardToAdd: [HeardNodeAnnotation] = []
-        for node in heardNodes {
-            // Signature first: building the annotation formats a relative
-            // date and localizes a string, so only do that when it's needed.
-            guard let signature = HeardNodeAnnotation.signature(for: node) else { continue }
-            if let current = existingHeardByKey[node.publicKeyHex] {
-                if current.signature != signature, let annotation = HeardNodeAnnotation(node) {
-                    mapView.removeAnnotation(current)
+        if heardNodes != coordinator.appliedHeardNodes {
+            coordinator.appliedHeardNodes = heardNodes
+            // Heard-only nodes: same remove/re-add-on-change approach.
+            let existingHeard = mapView.annotations.compactMap { $0 as? HeardNodeAnnotation }
+            let existingHeardByKey = Dictionary(existingHeard.map { ($0.keyHex, $0) }, uniquingKeysWith: { first, _ in first })
+            let currentHeardKeys = Set(heardNodes.filter { $0.latitude != nil && $0.longitude != nil }.map(\.publicKeyHex))
+            mapView.removeAnnotations(existingHeard.filter { !currentHeardKeys.contains($0.keyHex) })
+            var heardToAdd: [HeardNodeAnnotation] = []
+            for node in heardNodes {
+                // Signature first: building the annotation formats a relative
+                // date and localizes a string, so only do that when it's needed.
+                guard let signature = HeardNodeAnnotation.signature(for: node) else { continue }
+                if let current = existingHeardByKey[node.publicKeyHex] {
+                    if current.signature != signature, let annotation = HeardNodeAnnotation(node) {
+                        mapView.removeAnnotation(current)
+                        heardToAdd.append(annotation)
+                    }
+                } else if let annotation = HeardNodeAnnotation(node) {
                     heardToAdd.append(annotation)
                 }
-            } else if let annotation = HeardNodeAnnotation(node) {
-                heardToAdd.append(annotation)
             }
-        }
-        if !heardToAdd.isEmpty {
-            mapView.addAnnotations(heardToAdd)
-        }
+            if !heardToAdd.isEmpty {
+                mapView.addAnnotations(heardToAdd)
+            }
         }
 
         // Same staleness issue as ContactAnnotation above, same fix: a
@@ -326,6 +320,7 @@ struct MeshMapView: PlatformViewRepresentable {
                 ]
                 let overlay = RouteSegmentOverlay(coordinates: &coordinates, count: coordinates.count)
                 overlay.strokeColor = PlatformColor(TraceRoute.color(forSNR: segment.snr))
+                overlay.isEstimated = segment.isEstimated
                 mapView.addOverlay(overlay, level: .aboveLabels)
             }
             coordinator.appliedRouteSegments = routeSegments
@@ -433,9 +428,9 @@ struct MeshMapView: PlatformViewRepresentable {
             mapView.setRegion(initialRegion, animated: false)
         }
 
-        if coordinator.lastRecenterRequest != recenterRequest, let ownLocation {
+        if coordinator.lastRecenterRequest != recenterRequest, let target = recenterLocation ?? ownLocation {
             coordinator.lastRecenterRequest = recenterRequest
-            mapView.setCenter(ownLocation, animated: true)
+            mapView.setCenter(target, animated: true)
         }
     }
 
@@ -469,6 +464,8 @@ struct MeshMapView: PlatformViewRepresentable {
     final class RouteSegmentOverlay: MKPolyline {
         // fileprivate for the same reason as ColoredCircleOverlay.fillColor.
         fileprivate var strokeColor: PlatformColor = .gray
+        /// Ends at a guessed hop (see TraceRoute.Segment.isEstimated).
+        fileprivate var isEstimated = false
     }
 
     final class TrafficSegmentOverlay: MKPolyline {
@@ -478,6 +475,14 @@ struct MeshMapView: PlatformViewRepresentable {
     /// in `rendererFor overlay:` below — both are plain `MKPolyline`s
     /// otherwise, and they need different colors/styles.
     final class MeasureOverlay: MKPolyline {}
+
+    struct ContactPin: Equatable {
+        let id: String
+        let latitude, longitude: Double
+        let icon: String
+        let color: Color
+        let name: String
+    }
 
     final class ContactAnnotation: NSObject, MKAnnotation {
         let contactID: String
@@ -491,11 +496,11 @@ struct MeshMapView: PlatformViewRepresentable {
         // way to know it should look again, and `viewFor:` (where
         // icon/color get set) is likewise only called once per annotation
         // that stays on the map.
-        let signature: String
+        let signature: ContactPin
         var coordinate: CLLocationCoordinate2D { CLLocationCoordinate2D(latitude: contact.latitude, longitude: contact.longitude) }
         var title: String? { contact.advertisedName }
 
-        init(contact: PersistedContact, signature: String) {
+        init(contact: PersistedContact, signature: ContactPin) {
             self.contactID = contact.id
             self.contact = contact
             self.signature = signature
@@ -568,8 +573,8 @@ struct MeshMapView: PlatformViewRepresentable {
         var appliedTrafficSegments: [LiveTraffic.Segment] = []
         var appliedTrafficFlights: [LiveTraffic.Flight] = []
         /// See the pin diff in `updateMapView`.
-        var appliedContactsKey: String?
-        var appliedHeardKey: String?
+        var appliedContactsKey: [ContactPin]?
+        var appliedHeardNodes: [HeardNodeDirectory.Entry] = []
         /// Created the first time there's traffic to animate.
         var packetAnimator: TrafficPacketAnimator?
         /// Nil until the first update applies the chosen style.
@@ -596,6 +601,9 @@ struct MeshMapView: PlatformViewRepresentable {
                 renderer.strokeColor = routeSegment.strokeColor
                 renderer.lineWidth = 5
                 renderer.lineCap = .round
+                if routeSegment.isEstimated {
+                    renderer.lineDashPattern = [2, 10]
+                }
                 return renderer
             }
             if let measureLine = overlay as? MeasureOverlay {

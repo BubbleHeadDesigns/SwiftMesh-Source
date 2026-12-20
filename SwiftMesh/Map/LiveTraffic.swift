@@ -25,6 +25,9 @@ enum LiveTraffic {
     struct Packet: Sendable {
         let receivedAt: Date
         let data: ParsedRxLogData
+        /// Batched observers can reach the map a second after reception.
+        var publishedAt: Date?
+        var replayStart: Date { publishedAt ?? receivedAt }
     }
 
     enum Kind: String, CaseIterable, Sendable {
@@ -63,7 +66,7 @@ enum LiveTraffic {
         let kind: Kind
         /// 1 for a packet heard just now; with fading on, falling to 0 over
         /// `fadeDuration`.
-        let opacity: Double
+        var opacity: Double
     }
 
     /// Path hops of `data`, each the key-prefix bytes of one repeater.
@@ -88,19 +91,22 @@ enum LiveTraffic {
         fadeAfter: TimeInterval? = fadeDuration,
         locate: (Data) -> TraceRoute.Point?
     ) -> [Segment] {
+        let routes = flights(packets: packets, after: .distantPast, receiver: receiver, locate: locate)
+        return segments(routes, now: now, fadeAfter: fadeAfter)
+    }
+
+    private static func segments(_ routes: [Flight], now: Date, fadeAfter: TimeInterval?) -> [Segment] {
         // Several packets often take the same hop; keep the newest of each.
         var newest: [String: Segment] = [:]
         var order: [String] = []
-        for packet in packets {
-            let age = now.timeIntervalSince(packet.receivedAt)
+        for route in routes {
+            let age = now.timeIntervalSince(route.receivedAt)
             guard age >= 0, age <= (fadeAfter ?? retention) else { continue }
             // Rounded so the overlay only redraws as a line visibly fades.
             let opacity = fadeAfter.map { ((1 - age / $0) * 10).rounded() / 10 } ?? 1
             guard opacity > 0 else { continue }
-            let data = packet.data
-            guard let points = points(of: data, receiver: receiver, locate: locate) else { continue }
-
-            let kind = Kind(data.payloadType)
+            let points = route.points
+            let kind = route.kind
             for (start, end) in zip(points, points.dropFirst()) where start != end {
                 let key = "\(start.latitude),\(start.longitude)>\(end.latitude),\(end.longitude)|\(kind.rawValue)"
                 if let existing = newest[key], existing.opacity >= opacity { continue }
@@ -111,11 +117,69 @@ enum LiveTraffic {
         return order.compactMap { newest[$0] }
     }
 
+    nonisolated static let hopDuration: TimeInterval = 0.8
+    nonisolated static let arrivalFade: TimeInterval = 0.4
+
+    struct Display {
+        var segments: [Segment] = []
+        var flights: [Flight] = []
+        var nextRefresh: Date?
+
+        private mutating func refresh(at date: Date) {
+            nextRefresh = min(nextRefresh ?? date, date)
+        }
+
+        /// The moving trail owns the entire route until arrival. Only
+        /// retained history or Reduce Motion needs a MapKit polyline.
+        mutating func add(packets: [Packet], now: Date, receiver: TraceRoute.Point?,
+                          fade: Bool, reduceMotion: Bool, observer: Bool = false,
+                          locate: (Data) -> TraceRoute.Point?) {
+            // Skip old traffic before resolving relay positions. Each path
+            // byte can add at most one hop, plus the advert origin.
+            let candidates = fade ? packets.filter { packet in
+                let longest = Double(packet.data.pathNodes.count + 1) * hopDuration + arrivalFade
+                if reduceMotion { return now.timeIntervalSince(packet.receivedAt) < fadeDuration }
+                return now.timeIntervalSince(packet.replayStart) < longest
+            } : packets
+            let routes = LiveTraffic.flights(packets: candidates, after: now.addingTimeInterval(-retention),
+                                             receiver: receiver, locate: locate)
+            var stationary: [Flight] = []
+            for route in routes {
+                let age = now.timeIntervalSince(route.receivedAt)
+                guard age >= 0 else { continue }
+                let arrival = route.replayStart.addingTimeInterval(route.duration)
+                if !reduceMotion {
+                    let end = fade ? arrival.addingTimeInterval(arrivalFade) : arrival
+                    if now < end {
+                        flights.append(route)
+                        refresh(at: end)
+                        continue
+                    }
+                    if fade { continue }
+                }
+                if fade {
+                    guard age < fadeDuration else { continue }
+                    refresh(at: now.addingTimeInterval(0.5))
+                } else {
+                    refresh(at: route.receivedAt.addingTimeInterval(retention))
+                }
+                stationary.append(route)
+            }
+            let lines = LiveTraffic.segments(stationary, now: now, fadeAfter: fade ? fadeDuration : nil)
+            for var line in lines {
+                if observer { line.opacity = (line.opacity * 0.55 * 10).rounded() / 10 }
+                segments.append(line)
+            }
+        }
+    }
+
     /// One packet's whole journey, for animating it hop by hop.
     struct Flight: Equatable {
         let receivedAt: Date
+        let replayStart: Date
         let points: [TraceRoute.Point]
         let kind: Kind
+        var duration: TimeInterval { Double(points.count - 1) * hopDuration }
     }
 
     /// The packets received after `after` that crossed at least one located
@@ -133,7 +197,8 @@ enum LiveTraffic {
             var distinct: [TraceRoute.Point] = []
             for point in points where point != distinct.last { distinct.append(point) }
             guard distinct.count >= 2 else { return nil }
-            return Flight(receivedAt: packet.receivedAt, points: distinct, kind: Kind(packet.data.payloadType))
+            return Flight(receivedAt: packet.receivedAt, replayStart: packet.replayStart,
+                          points: distinct, kind: Kind(packet.data.payloadType))
         }
     }
 

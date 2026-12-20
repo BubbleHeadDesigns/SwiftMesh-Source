@@ -100,16 +100,22 @@ struct IsMeshConnectedIntent: AppIntent {
 /// Sends a flood advertisement through the companion currently connected to
 /// the foreground SwiftMesh app. A shortcut cannot retain or recreate a BLE
 /// session by itself, so a missing live connection is reported as a failure.
-struct SendMeshAdvertisementIntent: AppIntent {
+struct SendMeshAdvertisementIntent: AppIntent, ForegroundContinuableIntent {
     static let title: LocalizedStringResource = "Send Mesh Advertisement"
     static let description = IntentDescription("Broadcasts an advertisement through the connected SwiftMesh companion.")
-    static var openAppWhenRun: Bool { true }
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        if await DeviceHub.sendForegroundAdvertisement(flood: true) {
-            return .result(dialog: "SwiftMesh sent a flood advertisement.")
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
+        // Runs quietly when SwiftMesh already has a radio; otherwise asks to
+        // open it and waits for the radio (see MeshShortcutSupport).
+        guard try await MeshShortcutSupport.ensureConnected(
+            self, profileID: nil, reason: "Open SwiftMesh to reach your radio."
+        ) else {
+            return .result(value: false, dialog: "Open SwiftMesh and connect a node before sending an advertisement.")
         }
-        return .result(dialog: "Open SwiftMesh and connect a node before sending an advertisement.")
+        if await DeviceHub.sendForegroundAdvertisement(flood: true) {
+            return .result(value: true, dialog: "SwiftMesh sent a flood advertisement.")
+        }
+        return .result(value: false, dialog: "Open SwiftMesh and connect a node before sending an advertisement.")
     }
 }
 
@@ -117,51 +123,83 @@ struct SendMeshAdvertisementIntent: AppIntent {
 /// foreground app. `recipient` resolves through MeshContactEntityQuery
 /// (backed by MeshDirectoryStore) so Siri/Shortcuts can pick a saved
 /// contact by name instead of requiring a pasted public-key hex.
-struct SendMeshDirectMessageIntent: AppIntent {
+struct SendMeshDirectMessageIntent: AppIntent, ForegroundContinuableIntent {
     static let title: LocalizedStringResource = "Send Mesh Message"
     static let description = IntentDescription("Sends a direct message through the currently connected SwiftMesh companion.")
-    static var openAppWhenRun: Bool { true }
 
     @Parameter(title: "Recipient") var recipient: MeshContactEntity
     @Parameter(title: "Message") var message: String
+    /// On by default so Siri reads a dictated message back; turn it off in
+    /// a shortcut that runs unattended.
+    @Parameter(title: "Confirm Before Sending", default: true) var confirmBeforeSending: Bool
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
+    static var parameterSummary: some ParameterSummary {
+        Summary("Send \(\.$message) to \(\.$recipient)") {
+            \.$confirmBeforeSending
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            return .result(dialog: "Enter a message to send.")
+            return .result(value: false, dialog: "Enter a message to send.")
         }
         guard MeshMessageLimits.isWithinLimit(text) else {
-            return .result(dialog: "That message is too long for the mesh — keep it to \(MeshMessageLimits.maxTextBytes) bytes.")
+            return .result(value: false, dialog: "That message is too long for the mesh — keep it to \(MeshMessageLimits.maxTextBytes) bytes.")
+        }
+        guard try await MeshShortcutSupport.ensureConnected(
+            self, profileID: recipient.profileID, reason: "Open SwiftMesh to reach your radio."
+        ) else {
+            return .result(value: false, dialog: "Open SwiftMesh, connect a node, and confirm \(recipient.name) is a contact on the currently connected device before sending.")
+        }
+        if confirmBeforeSending {
+            // A cancel throws and ends the run before anything is sent.
+            try await requestConfirmation(actionName: .send, dialog: "Send \"\(text)\" to \(recipient.name)?")
         }
         if await DeviceHub.sendForegroundDirectMessage(text: text, toPublicKeyHex: recipient.publicKeyHex, onlyIfActiveProfileIs: recipient.profileID) {
-            return .result(dialog: "SwiftMesh queued your direct message to \(recipient.name).")
+            return .result(value: true, dialog: "SwiftMesh queued your direct message to \(recipient.name).")
         }
-        return .result(dialog: "Open SwiftMesh, connect a node, and confirm \(recipient.name) is a contact on the currently connected device before sending.")
+        return .result(value: false, dialog: "Open SwiftMesh, connect a node, and confirm \(recipient.name) is a contact on the currently connected device before sending.")
     }
 }
 
 /// Sends a channel message the same way SendMeshDirectMessageIntent sends a
 /// direct message, resolving `channel` through MeshChannelEntityQuery.
-struct SendMeshChannelMessageIntent: AppIntent {
+struct SendMeshChannelMessageIntent: AppIntent, ForegroundContinuableIntent {
     static let title: LocalizedStringResource = "Send Mesh Channel Message"
     static let description = IntentDescription("Sends a message to a joined channel through the currently connected SwiftMesh companion.")
-    static var openAppWhenRun: Bool { true }
 
     @Parameter(title: "Channel") var channel: MeshChannelEntity
     @Parameter(title: "Message") var message: String
+    /// Same as SendMeshDirectMessageIntent's.
+    @Parameter(title: "Confirm Before Sending", default: true) var confirmBeforeSending: Bool
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
+    static var parameterSummary: some ParameterSummary {
+        Summary("Send \(\.$message) to \(\.$channel)") {
+            \.$confirmBeforeSending
+        }
+    }
+
+    func perform() async throws -> some IntentResult & ReturnsValue<Bool> & ProvidesDialog {
         let text = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
-            return .result(dialog: "Enter a message to send.")
+            return .result(value: false, dialog: "Enter a message to send.")
         }
         guard MeshMessageLimits.isWithinLimit(text) else {
-            return .result(dialog: "That message is too long for the mesh — keep it to \(MeshMessageLimits.maxTextBytes) bytes.")
+            return .result(value: false, dialog: "That message is too long for the mesh — keep it to \(MeshMessageLimits.maxTextBytes) bytes.")
+        }
+        guard try await MeshShortcutSupport.ensureConnected(
+            self, profileID: channel.profileID, reason: "Open SwiftMesh to reach your radio."
+        ) else {
+            return .result(value: false, dialog: "Open SwiftMesh, connect a node, and confirm \(channel.name) is still joined on the currently connected device before sending.")
+        }
+        if confirmBeforeSending {
+            try await requestConfirmation(actionName: .send, dialog: "Send \"\(text)\" to everyone on \(channel.name)?")
         }
         if await DeviceHub.sendForegroundChannelMessage(text: text, channelIndex: channel.index, onlyIfActiveProfileIs: channel.profileID) {
-            return .result(dialog: "SwiftMesh queued your message to \(channel.name).")
+            return .result(value: true, dialog: "SwiftMesh queued your message to \(channel.name).")
         }
-        return .result(dialog: "Open SwiftMesh, connect a node, and confirm \(channel.name) is still joined on the currently connected device before sending.")
+        return .result(value: false, dialog: "Open SwiftMesh, connect a node, and confirm \(channel.name) is still joined on the currently connected device before sending.")
     }
 }
 
@@ -214,6 +252,24 @@ struct SwiftMeshAppShortcuts: AppShortcutsProvider {
             ],
             shortTitle: "Send Channel Message",
             systemImageName: "megaphone"
+        )
+        AppShortcut(
+            intent: GetRecentMeshMessagesIntent(),
+            phrases: [
+                "Read my mesh messages from \(\.$conversation) in \(.applicationName)",
+                "Get my latest mesh messages in \(.applicationName)"
+            ],
+            shortTitle: "Recent Messages",
+            systemImageName: "text.bubble"
+        )
+        AppShortcut(
+            intent: ShareMeshLocationIntent(),
+            phrases: [
+                "Share my location with \(\.$conversation) in \(.applicationName)",
+                "Share my location on the mesh in \(.applicationName)"
+            ],
+            shortTitle: "Share My Location",
+            systemImageName: "location.fill"
         )
         if #available(iOS 26.0, macOS 26.0, *) {
             // `question` is a free-form String, and AppShortcut phrases only

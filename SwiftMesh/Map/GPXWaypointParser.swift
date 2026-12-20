@@ -33,6 +33,8 @@ enum GPXWaypointParser: Error {
     static func parseDocument(_ data: Data) throws -> GPXImport {
         let delegate = Delegate()
         let parser = XMLParser(data: data)
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
         parser.delegate = delegate
         guard parser.parse() else { throw parser.parserError ?? invalidDocument }
         return GPXImport(waypoints: delegate.waypoints, trackPoints: delegate.trackPoints)
@@ -95,5 +97,52 @@ enum GPXWaypointParser: Error {
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return fractional.date(from: text)
+    }
+}
+
+/// GPX 1.1 uses decimal coordinates, never scientific notation. Longitude
+/// excludes +180, which is the same meridian as -180.
+enum GPXWriter {
+    static func document(waypoints: [GPXWaypoint], track: [GPXTrackPoint]) -> String {
+        var lines = [#"<?xml version="1.0" encoding="UTF-8"?>"#,
+                     #"<gpx version="1.1" creator="SwiftMesh" xmlns="http://www.topografix.com/GPX/1/1">"#]
+        for point in waypoints {
+            guard let pair = coordinates(point.latitude, point.longitude) else { continue }
+            lines.append("  <wpt \(pair)><name>\(escape(point.name))</name><type>\(escape(point.type))</type></wpt>")
+        }
+        var opened = false
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        for point in track {
+            guard let pair = coordinates(point.latitude, point.longitude) else { continue }
+            if !opened {
+                lines.append("  <trk><name>SwiftMesh Local Track</name><trkseg>")
+                opened = true
+            }
+            let time = point.recordedAt.map { "<time>\(formatter.string(from: $0))</time>" } ?? ""
+            lines.append("    <trkpt \(pair)>\(time)</trkpt>")
+        }
+        if opened { lines.append("  </trkseg></trk>") }
+        lines.append("</gpx>")
+        return lines.joined(separator: "\n")
+    }
+
+    private static func coordinates(_ lat: Double, _ lon: Double) -> String? {
+        guard (-90...90).contains(lat), (-180...180).contains(lon) else { return nil }
+        let longitude = String(format: "%.9f", lon)
+        let x = longitude == "180.000000000" ? "-180.000000000" : longitude
+        return "lat=\"\(String(format: "%.9f", lat))\" lon=\"\(x)\""
+    }
+
+    private static func escape(_ text: String) -> String {
+        let scalars = text.unicodeScalars.filter {
+            switch $0.value {
+            case 9, 10, 13, 32...0xd7ff, 0xe000...0xfffd, 0x10000...0x10ffff: true
+            default: false
+            }
+        }
+        return String(scalars).replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
     }
 }

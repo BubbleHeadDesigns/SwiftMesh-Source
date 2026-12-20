@@ -321,11 +321,11 @@ enum MeshCoreUplinkPayload {
     }
 
     /// UTC with an explicit offset, e.g. 2026-11-04T19:07:11.191000+00:00.
-    private nonisolated(unsafe) static let timestampFormatter: DateFormatter = {
+    private static let timestampFormatter: DateFormatter = {
         let utc = formatter("yyyy-MM-dd'T'HH:mm:ss.SSSSSSxxx")
         utc.timeZone = TimeZone(identifier: "UTC")
         return utc
     }()
-    private nonisolated(unsafe) static let timeFormatter = formatter("HH:mm:ss")
-    private nonisolated(unsafe) static let dateFormatter = formatter("d/M/yyyy")
+    private static let timeFormatter = formatter("HH:mm:ss")
+    private static let dateFormatter = formatter("d/M/yyyy")
 }

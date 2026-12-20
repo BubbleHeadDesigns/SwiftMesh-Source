@@ -30,9 +30,8 @@ public enum DeliveryStatus: String, Codable, Sendable {
 public final class MessageReaction {
     public var emoji: String
     public var addedAt: Date
-    /// Local-only (see docs/PLAN.md open question #1: no verified interop
-    /// format for reactions across MeshCore clients), so this never leaves
-    /// the device that added it.
+    /// Local annotations only. Radio reactions are separate text rows
+    /// and never cause existing annotations to be transmitted.
     public init(emoji: String, addedAt: Date = .now) {
         self.emoji = emoji
         self.addedAt = addedAt
@@ -58,6 +57,7 @@ public final class PersistedMessage {
 
     // Channel messages
     public var channelIndex: UInt8?
+    var channelFingerprint: Data?
     /// Sender key prefix from the correlated raw packet. Channel messages do
     /// not expose a full sender key, but this allows an ACK to address a
     /// known sender by name or compact ID without inventing an identity.

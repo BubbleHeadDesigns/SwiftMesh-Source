@@ -25,8 +25,7 @@ struct TelemetryHistoryView: View {
     }
 
     private var visibleSamples: [TelemetrySample] {
-        let cutoff = Date.now.addingTimeInterval(-range.duration)
-        return samples.filter { $0.timestamp >= cutoff }
+        TelemetryHistoryStore.visible(samples, duration: range.duration, now: .now)
     }
 
     /// Series in a stable order: battery and noise first, then sensors.
@@ -41,6 +40,7 @@ struct TelemetryHistoryView: View {
     }
 
     var body: some View {
+        let entries = series
         List {
             Section {
                 Picker("Range", selection: $range) {
@@ -50,12 +50,16 @@ struct TelemetryHistoryView: View {
             } footer: {
                 Text("Recorded each time this node replies with telemetry or status, kept for 30 days on this device.")
             }
-            if series.isEmpty {
+            if entries.isEmpty {
                 ContentUnavailableView("No readings yet", systemImage: "chart.xyaxis.line",
                                        description: Text("Request telemetry or status from this node to start its history."))
             }
-            ForEach(series, id: \.name) { entry in
+            ForEach(entries, id: \.name) { entry in
                 Section(entry.unit.isEmpty ? entry.name : "\(entry.name) (\(entry.unit))") {
+                    if let latest = entry.samples.last {
+                        LabeledContent("Latest", value: latest.timestamp.formatted(date: .abbreviated, time: .standard))
+                        LabeledContent("Samples", value: entry.samples.count.formatted())
+                    }
                     TelemetrySeriesChart(samples: entry.samples, unit: entry.unit)
                 }
             }

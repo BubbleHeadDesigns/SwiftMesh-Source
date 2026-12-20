@@ -58,6 +58,22 @@ final class WatchConnectivityClient: NSObject {
         case failed
     }
 
+    enum ReportResult { case accepted, failed, unconfirmed }
+
+    /// Never retry a time-sensitive report after a lost reply. The phone
+    /// may already have submitted it to the radio.
+    func sendReport(text: String, threadKey: String) async -> ReportResult {
+        guard let session, session.activationState == .activated, session.isReachable else { return .failed }
+        let request = Message([
+            WatchRequestKey.type: WatchRequestType.sendMessage,
+            WatchRequestKey.threadKey: threadKey,
+            WatchRequestKey.text: text
+        ])
+        guard let reply = await Self.exchange(request),
+              let sent = reply.values[WatchRequestKey.sent] as? Bool else { return .unconfirmed }
+        return sent ? .accepted : .failed
+    }
+
     /// Sends now when the phone is reachable; otherwise queues the message
     /// with `transferUserInfo`, which the system delivers to the phone (even
     /// in the background) once it's in range again.
@@ -69,10 +85,12 @@ final class WatchConnectivityClient: NSObject {
             WatchRequestKey.text: text
         ]
         guard session.isReachable else {
+            guard MECPReport.canQueueFromWatch(text) else { return .failed }
             session.transferUserInfo(request)
             return .queued
         }
         guard let reply = await Self.exchange(Message(request)) else {
+            guard MECPReport.canQueueFromWatch(text) else { return .failed }
             session.transferUserInfo(request)
             return .queued
         }
@@ -120,6 +138,7 @@ final class WatchConnectivityClient: NSObject {
         init(_ values: [String: Any]) { self.values = values }
     }
 
+    /// Times out after 5 seconds to avoid hanging when no reply arrives.
     /// Sends one request and waits for the phone's reply (nil on error).
     ///
     /// Nonisolated on purpose. WatchConnectivity runs the reply and error
@@ -129,13 +148,23 @@ final class WatchConnectivityClient: NSObject {
     /// called off the main thread. That was the crash on a real watch:
     /// the simulator never hit it because no phone ever answered.
     nonisolated private static func exchange(_ message: Message) async -> Message? {
-        await withCheckedContinuation { continuation in
-            WCSession.default.sendMessage(message.values, replyHandler: { reply in
-                continuation.resume(returning: Message(reply))
-            }, errorHandler: { _ in
-                continuation.resume(returning: nil)
-            })
+        let (replies, continuation) = AsyncStream<Message>.makeStream(bufferingPolicy: .bufferingOldest(1))
+        let deadline = Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            continuation.finish()
         }
+        defer {
+            deadline.cancel()
+            continuation.finish()
+        }
+        WCSession.default.sendMessage(message.values, replyHandler: { reply in
+            continuation.yield(Message(reply))
+            continuation.finish()
+        }, errorHandler: { _ in
+            continuation.finish()
+        })
+        var iterator = replies.makeAsyncIterator()
+        return await iterator.next()
     }
 }
 
@@ -169,7 +198,13 @@ extension WatchConnectivityClient: WCSessionDelegate {
         if let data = applicationContext[watchApplicationContextChatsKey] as? Data,
            let chats = try? JSONDecoder().decode([WatchChatSummary].self, from: data) {
             WatchCache.saveChats(chats)
-            Task { @MainActor in self.chats = chats }
+            Task { @MainActor in
+                let namesChanged = self.chats.map(\.title) != chats.map(\.title)
+                self.chats = chats
+                // Siri matches "… message to <name>" against a snapshot of
+                // the conversation names; refresh it when they change.
+                if namesChanged { SwiftMeshWatchShortcuts.updateAppShortcutParameters() }
+            }
         }
         // Persisted for the complication's own process to read (see
         // MeshWatchComplication.swift) — it has no WatchConnectivity

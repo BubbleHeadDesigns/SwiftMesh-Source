@@ -1,7 +1,7 @@
-# Modified 2026-12-20 by BubbleHead Designs for source distribution (blank development team settings).
+# Modified 2026-12-20 by BubbleHead Designs for source distribution (blank signing team settings).
 # XcodeGen project spec. Generate the Xcode project with:
 #   xcodegen generate
-# then open SwiftMesh.xcodeproj. See SETUP.md for prerequisites.
+# then open SwiftMesh.xcodeproj. See BUILDING.md for prerequisites.
 name: SwiftMesh
 options:
   bundleIdPrefix: dev.swiftmesh
@@ -16,14 +16,16 @@ settings:
     # its widgets, the watch app and the watch widgets all inherit these:
     # Apple requires an embedded extension or watch app to carry exactly its
     # host's version and build, so bump only here, never per target.
-    MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "31"
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: "40"
     # Lets Xcode extract SwiftUI string literals into the String Catalogs.
     # Without it most of the UI never reached Localizable.xcstrings, so it
     # stayed in English in every language.
     SWIFT_EMIT_LOC_STRINGS: YES
 
 packages:
+  CVoice:
+    path: Packages/Codec2
   MeshCore:
     path: Packages/MeshCore
 
@@ -39,18 +41,20 @@ targets:
         excludes:
           - LaunchScreen.storyboard
     dependencies:
+      - package: CVoice
       - package: MeshCore
         product: MeshCore
       - target: SwiftMeshWidgets
         embed: true
         platforms: [iOS]
-      # The Apple Watch app (target SwiftMeshWatch) is held back from 1.0:
-      # it has never run on a real watch. To ship it in 1.1, embed it again:
-      #   - target: SwiftMeshWatch
-      #     embed: true
-      #     platforms: [iOS]
-      # TestFlight and the App Store then install it on a paired watch
-      # through the iPhone (see CURRENT_WORK_HANDOFF.md item 21).
+      # The Apple Watch app ships inside the iOS app, free. TestFlight and
+      # the App Store install it on a paired watch through the iPhone, so
+      # it doesn't depend on Xcode being able to see the watch (see
+      # CURRENT_WORK_HANDOFF.md item 21 for that separate problem). Held
+      # back from 1.0, restored for 1.0.1 build 33.
+      - target: SwiftMeshWatch
+        embed: true
+        platforms: [iOS]
       - sdk: libsqlite3.tbd
     info:
       path: SwiftMesh/Info.plist
@@ -58,10 +62,19 @@ targets:
         CFBundleDisplayName: SwiftMesh
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Required for the Mac App Store; ignored on iOS.
+        LSApplicationCategoryType: public.app-category.social-networking
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: dev.swiftmesh.backup
+            UTTypeDescription: SwiftMesh Backup
+            UTTypeConformsTo: [public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [swiftmeshbackup]
         CFBundleURLTypes:
           - CFBundleURLName: dev.swiftmesh.mesh
             CFBundleURLSchemes: [meshcore]
         NSBluetoothAlwaysUsageDescription: SwiftMesh uses Bluetooth to connect to your MeshCore node.
+        NSMicrophoneUsageDescription: SwiftMesh records a voice clip only when you tap Record in a direct chat.
         NSCameraUsageDescription: SwiftMesh uses the camera to scan contact and channel QR codes.
         NSFaceIDUsageDescription: SwiftMesh uses Face ID to unlock the app when App Lock is turned on.
         NSLocalNetworkUsageDescription: "SwiftMesh connects to devices on your local network only when you turn them on: Wi-Fi MeshCore nodes, an MQTT broker, or ATAK/TAK Server for the TAK Gateway."
@@ -95,7 +108,7 @@ targets:
         SWIFT_VERSION: "6.0"
         SWIFT_STRICT_CONCURRENCY: complete
         PRODUCT_BUNDLE_IDENTIFIER: dev.swiftmesh.mesh
-        # See SETUP.md for independent signing.
+        # See BUILDING.md for independent signing.
         DEVELOPMENT_TEAM: ""
         TARGETED_DEVICE_FAMILY: "1,2"
         ENABLE_PREVIEWS: true
@@ -262,5 +275,13 @@ schemes:
     test:
       targets:
         - SwiftMeshTests_macOS
+    run:
+      config: Debug
+  # Runs the watch app on a paired Apple Watch (or a watch simulator) on its
+  # own. The App Store build still ships it embedded in SwiftMesh iOS.
+  SwiftMesh watchOS:
+    build:
+      targets:
+        SwiftMeshWatch: all
     run:
       config: Debug

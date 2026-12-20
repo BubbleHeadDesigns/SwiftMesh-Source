@@ -72,11 +72,26 @@ struct SpectrumChart: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            chart
+            if samples.isEmpty {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.gray.opacity(0.08))
+                    Text("No samples yet")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("No samples available")
+                }
                 .frame(height: height)
-                .accessibilityLabel("Noise floor and received signal strength over time, \(Text(style.title)) style")
-            readout
+                .accessibilityElement(children: .combine)
+            } else {
+                chart
+                    .frame(height: height)
+                    .accessibilityLabel("Noise floor and received signal strength over time")
+                readout
+            }
         }
+        .accessibilityElement(children: .contain)
+        .accessibilityHint(samples.isEmpty ? "Waiting for first reading" : "Tap or drag on the chart for a reading")
     }
 
     @ViewBuilder
@@ -135,7 +150,7 @@ struct SpectrumChart: View {
         }
         .chartXSelection(value: $selectedDate)
         .padding(8)
-        .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
+        .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 8))
     }
 
     /// Each sample's signal as a bar rising from that moment's noise floor,
@@ -165,17 +180,19 @@ struct SpectrumChart: View {
         let newestRow = cells.map(\.rowStart).max() ?? .now
         func minutesAgo(_ date: Date) -> Double { (newestRow.timeIntervalSince(date) / 60).rounded() }
         let rowCount = max((cells.map { minutesAgo($0.rowStart) }.max() ?? 0) + 1, 1)
+        let yMin = -rowCount
         return Chart(cells) { cell in
             let row = minutesAgo(cell.rowStart)
+            let yStartVal = -row
+            let yEndVal = -(row + 1)
             RectangleMark(
                 xStart: .value("Level", cell.levelLow), xEnd: .value("Level", cell.levelLow + 5),
-                // Negative so the newest row sits at the top.
-                yStart: .value("Minutes ago", -row), yEnd: .value("Minutes ago", -row - 1)
+                yStart: .value("Minutes ago", yStartVal), yEnd: .value("Minutes ago", yEndVal)
             )
             .foregroundStyle(waterfallColor(Double(cell.count) / Double(maxCount)))
         }
         .chartXScale(domain: yDomain)
-        .chartYScale(domain: -rowCount...0)
+        .chartYScale(domain: ClosedRange(uncheckedBounds: (lower: yMin, upper: 0)))
         .chartXAxis {
             AxisMarks { _ in
                 AxisGridLine().foregroundStyle(Color.white.opacity(0.15))
@@ -196,7 +213,7 @@ struct SpectrumChart: View {
             set: { selectedDate = $0.map { newestRow.addingTimeInterval($0 * 60 + 30) } }
         ))
         .padding(8)
-        .background(Color.black, in: RoundedRectangle(cornerRadius: 8))
+        .background(.fill.tertiary, in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var lineChart: some View {
@@ -221,6 +238,8 @@ struct SpectrumChart: View {
             RuleMark(x: .value("Selected", selected.timestamp))
                 .foregroundStyle(.secondary)
                 .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 2]))
+                .accessibilityLabel("Selected time")
+                .accessibilityValue("Selected time")
         }
     }
 
@@ -228,21 +247,27 @@ struct SpectrumChart: View {
     private var readout: some View {
         if let selected {
             let margin = selected.rssi - selected.noiseFloor
+            let marginAbs = Int(abs(margin))
+            let marginPhrase = margin >= 0 ? "\(marginAbs) dB above noise" : "\(marginAbs) dB below noise"
+            let valueString = "RSSI \(Int(selected.rssi)) dBm, \(marginPhrase), noise floor \(Int(selected.noiseFloor)) dBm, \(selected.timestamp.formatted(.relative(presentation: .numeric)))"
             HStack(spacing: 12) {
                 Label("RSSI \(Int(selected.rssi)) dBm", systemImage: "antenna.radiowaves.left.and.right")
                 Text(margin >= 0
-                     ? "\(Int(margin)) dB above noise (\(Int(selected.noiseFloor)) dBm)"
-                     : "\(Int(-margin)) dB below noise (\(Int(selected.noiseFloor)) dBm)")
+                     ? "\(marginAbs) dB above noise (\(Int(selected.noiseFloor)) dBm)"
+                     : "\(marginAbs) dB below noise (\(Int(selected.noiseFloor)) dBm)")
                 Spacer()
                 Text(selected.timestamp, format: .relative(presentation: .numeric))
                     .foregroundStyle(.secondary)
             }
             .font(.caption.monospacedDigit())
-            .accessibilityElement(children: .combine)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Selected reading")
+            .accessibilityValue(valueString)
         } else {
             Text("Tap or drag on the chart for a reading.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .accessibilityLabel("Tap or drag on the chart for a reading")
         }
     }
 
@@ -250,9 +275,12 @@ struct SpectrumChart: View {
 
     private var yDomain: ClosedRange<Double> {
         let values = samples.flatMap { [$0.noiseFloor, $0.rssi] }
-        let low = (values.min() ?? -130) - 5
-        let high = (values.max() ?? -60) + 5
-        return low...max(high, low + 10)
+        guard let minVal = values.min(), let maxVal = values.max() else {
+            return -130 ... -60
+        }
+        let low = minVal - 5
+        let high = max(maxVal + 5, low + 10)
+        return low...high
     }
 
     private var floorBaseline: Double { yDomain.lowerBound }

@@ -163,6 +163,21 @@
           }
         }
       }
+    },
+    "NSMicrophoneUsageDescription" : {
+      "comment" : "Privacy - Microphone Usage Description",
+      "extractionState" : "extracted_with_value",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "SwiftMesh records a voice clip only when you tap Record in a direct chat."
+          }
+        }
+      }
+    },
+    "SwiftMesh Backup" : {
+
     }
   },
   "version" : "1.3"

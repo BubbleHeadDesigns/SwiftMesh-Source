@@ -54,6 +54,10 @@ struct MeshWatchStatusProvider: TimelineProvider {
     @available(watchOS 26.0, *)
     func relevance() async -> WidgetRelevance<Void> {
         guard let status = WatchStatusSnapshotStore.load(), status.totalUnreadCount > 0, !status.isStale() else {
+            if let status = WatchStatusSnapshotStore.load(), !status.isConnected, !status.isStale() {
+                let window = DateInterval(start: .now, duration: 10 * 60)
+                return WidgetRelevance([WidgetRelevanceAttribute(context: .date(interval: window, kind: .scheduled))])
+            }
             return WidgetRelevance([])
         }
         let window = DateInterval(start: .now, duration: 30 * 60)
@@ -88,9 +92,9 @@ struct MeshWatchComplicationEntryView: View {
     }
 
     private var statusLine: String {
-        guard let status = entry.status else { return "Not connected" }
-        if !isConnected { return "Not connected" }
-        return status.totalUnreadCount > 0 ? "\(status.totalUnreadCount) unread" : "Connected"
+        guard let status = entry.status else { return String(localized: "Not connected") }
+        if !isConnected { return String(localized: "Not connected") }
+        return status.totalUnreadCount > 0 ? String(localized: "\(status.totalUnreadCount) unread") : String(localized: "Connected")
     }
 
     @ViewBuilder

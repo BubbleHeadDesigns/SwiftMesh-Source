@@ -29,7 +29,7 @@ final class WatchConnectivityService: NSObject {
 
     private weak var hub: DeviceHub?
     private var modelContext: ModelContext?
-    private var pushTask: Task<Void, Never>?
+    private(set) var pushTask: Task<Void, Never>?
     /// What the Watch was last told, minus the per-tick `updatedAt`
     /// timestamp — see `pushCurrentContext`.
     private var lastPushedChats: [WatchChatSummary]?
@@ -53,11 +53,23 @@ final class WatchConnectivityService: NSObject {
         let session = WCSession.default
         session.delegate = self
         session.activate()
-        startPushLoop()
+        updatePushLoop()
     }
 
-    private func startPushLoop() {
-        pushTask?.cancel()
+    private func updatePushLoop() {
+        let session = WCSession.default
+        updatePushLoop(available: session.activationState == .activated && session.isPaired && session.isWatchAppInstalled)
+    }
+
+    func updatePushLoop(available: Bool) {
+        guard available else {
+            pushTask?.cancel()
+            pushTask = nil
+            // A new installation needs a snapshot even if its contents match.
+            lastPushedChats = nil
+            return
+        }
+        guard pushTask == nil else { return }
         pushTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
@@ -162,18 +174,14 @@ final class WatchConnectivityService: NSObject {
         // and makes sure a thread with unread mail still appears even if
         // its last message fell outside the recent slice.
         var recentDescriptor = FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate<PersistedMessage> { $0.deviceProfileID == profileID && $0.isDeletedLocally == false },
-            sortBy: [SortDescriptor(\.receivedAt, order: .reverse)]
+            predicate: #Predicate<PersistedMessage> { $0.deviceProfileID == profileID && $0.isDeletedLocally == false && !$0.isKeywordFiltered },
+            sortBy: [SortDescriptor(\.receivedAt, order: .reverse), SortDescriptor(\.id)]
         )
         recentDescriptor.fetchLimit = Self.recentMessageWindow
         let recentMessages = (try? modelContext.fetch(recentDescriptor)) ?? []
-        let unreadMessages = (try? modelContext.fetch(FetchDescriptor<PersistedMessage>(
-            predicate: #Predicate<PersistedMessage> {
-                $0.deviceProfileID == profileID && $0.isDeletedLocally == false
-                    && $0.isRead == false && $0.isOutgoing == false
-            },
-            sortBy: [SortDescriptor(\.receivedAt, order: .reverse)]
-        ))) ?? []
+        var unreadDescriptor = UnreadCounter.visibleIncoming(profileID: profileID)
+        unreadDescriptor.sortBy = recentDescriptor.sortBy
+        let unreadMessages = (try? modelContext.fetch(unreadDescriptor)) ?? []
         let channels = (try? modelContext.fetch(FetchDescriptor<PersistedChannel>(
             predicate: #Predicate<PersistedChannel> { $0.deviceProfileID == profileID }
         ))) ?? []
@@ -249,18 +257,18 @@ final class WatchConnectivityService: NSObject {
         case let .direct(peerHex):
             descriptor = FetchDescriptor<PersistedMessage>(
                 predicate: #Predicate<PersistedMessage> {
-                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false
+                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false && !$0.isKeywordFiltered
                         && $0.peerPublicKeyHex == peerHex && $0.kindRawValue == "direct"
                 },
-                sortBy: [SortDescriptor(\.receivedAt, order: .reverse)]
+                sortBy: [SortDescriptor(\.receivedAt, order: .reverse), SortDescriptor(\.id)]
             )
         case let .channel(index):
             descriptor = FetchDescriptor<PersistedMessage>(
                 predicate: #Predicate<PersistedMessage> {
-                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false
+                    $0.deviceProfileID == profileID && $0.isDeletedLocally == false && !$0.isKeywordFiltered
                         && $0.channelIndex == index && $0.kindRawValue == "channel"
                 },
-                sortBy: [SortDescriptor(\.receivedAt, order: .reverse)]
+                sortBy: [SortDescriptor(\.receivedAt, order: .reverse), SortDescriptor(\.id)]
             )
         case .unknown:
             return []
@@ -381,7 +389,11 @@ final class WatchConnectivityService: NSObject {
 
 extension WatchConnectivityService: WCSessionDelegate {
     nonisolated func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
-        Task { @MainActor in self.pushCurrentContext() }
+        Task { @MainActor in self.updatePushLoop() }
+    }
+
+    nonisolated func sessionWatchStateDidChange(_ session: WCSession) {
+        Task { @MainActor in self.updatePushLoop() }
     }
 
     /// Messages the watch queued while the phone was out of range
@@ -392,13 +404,20 @@ extension WatchConnectivityService: WCSessionDelegate {
               let text = userInfo[WatchRequestKey.text] as? String
         else { return }
         Task { @MainActor in
+            // Older watches may already have queued a report before updating.
+            guard MECPReport.canQueueFromWatch(text) else {
+                NotificationManager.shared.postWatchMessageNotSent(text: text)
+                return
+            }
             let sent = await self.sendMessage(threadKey: threadKey, text: text)
             if !sent { NotificationManager.shared.postWatchMessageNotSent(text: text) }
             self.pushCurrentContext()
         }
     }
 
-    nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
+    nonisolated func sessionDidBecomeInactive(_ session: WCSession) {
+        Task { @MainActor in self.updatePushLoop() }
+    }
     nonisolated func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 
     nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any], replyHandler: @escaping ([String: Any]) -> Void) {
@@ -419,7 +438,9 @@ extension WatchConnectivityService: WCSessionDelegate {
             }
             if type == WatchRequestType.retry {
                 let id = (box.message[WatchRequestKey.messageID] as? String).flatMap(UUID.init(uuidString:))
-                let ok = id.map { self.hub?.retryMessage(id: $0) ?? false } ?? false
+                let ok: Bool
+                if let id { ok = await self.hub?.retryMessage(id: id) ?? false }
+                else { ok = false }
                 box.reply([WatchRequestKey.ok: ok])
                 return
             }

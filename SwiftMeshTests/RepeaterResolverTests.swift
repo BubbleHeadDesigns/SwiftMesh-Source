@@ -158,3 +158,86 @@ struct RepeaterResolverTests {
         #expect(hop.name == "Two" && hop.isCertain)
     }
 }
+
+extension HeardNodeDirectoryTests {
+    @Test("A later advert without route evidence clears the previous hop estimate")
+    func freshUnknownHopCount() throws {
+        let directory = HeardNodeDirectory(fileURL: nil)
+        let start = Date()
+        let node = advert(name: "Hill")
+        directory.record(node, hopCount: 6, at: start)
+        directory.record(node, at: start.addingTimeInterval(4))
+        #expect(directory.entry(forKeyHex: node.publicKeyHex)?.hopCount == 6)
+        directory.record(node, at: start.addingTimeInterval(34))
+        let latest = try #require(directory.entry(forKeyHex: node.publicKeyHex))
+        #expect(latest.hopCount == nil)
+        directory.record(node, hopCount: 8, at: start.addingTimeInterval(35))
+        #expect(directory.entry(forKeyHex: node.publicKeyHex)?.hopCount == 8)
+    }
+
+    @Test("Older observations cannot replace current relay metadata or route evidence")
+    func staleObservation() throws {
+        let directory = HeardNodeDirectory(fileURL: nil)
+        let now = Date()
+        let node = advert(name: "Current", lat: 35)
+        directory.record(node, hopCount: 5, at: now)
+        let expected = try #require(directory.entry(forKeyHex: node.publicKeyHex))
+        let revision = directory.revision
+        directory.record(advert(name: "Older", lat: 36), hopCount: 1, at: now.addingTimeInterval(-60))
+        #expect(directory.entry(forKeyHex: node.publicKeyHex) == expected)
+        #expect(directory.revision == revision)
+        directory.record(node, hopCount: 0, at: now)
+        #expect(directory.entry(forKeyHex: node.publicKeyHex)?.hopCount == 0)
+    }
+}
+
+extension HeardNodeDirectoryTests {
+    @Test("Directory reload removes expired and duplicate adverts before capacity ranking")
+    func reloadUnderPressure() throws {
+        let now = Date()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        func node(_ number: Int, days: Int, name: String = "Relay") -> HeardNodeDirectory.Entry {
+            let key = String(format: "%064x", number)
+            return .init(publicKeyHex: key, name: name, typeRawValue: 2,
+                         lastHeard: now.addingTimeInterval(-Double(days) * 86400))
+        }
+        var entries = (1...4999).map { node($0, days: 1) }
+        entries += [node(5000, days: 59), node(5001, days: 61), node(1, days: 10, name: "Old")]
+        try JSONEncoder().encode(entries).write(to: file)
+        let loaded = HeardNodeDirectory(fileURL: file)
+        #expect(loaded.entries.count == 5000)
+        #expect(loaded.entry(forKeyHex: node(1, days: 1).publicKeyHex)?.name == "Relay")
+        #expect(loaded.entry(forKeyHex: node(5000, days: 59).publicKeyHex) != nil)
+        #expect(loaded.entry(forKeyHex: node(5001, days: 61).publicKeyHex) == nil)
+
+        entries.append(node(5002, days: 1))
+        try JSONEncoder().encode(entries).write(to: file)
+        let capped = HeardNodeDirectory(fileURL: file)
+        #expect(capped.entries.count == 5000)
+        #expect(capped.entry(forKeyHex: node(5000, days: 59).publicKeyHex) == nil)
+        #expect(capped.entry(forKeyHex: node(5002, days: 1).publicKeyHex) != nil)
+    }
+
+    @Test("An uninterrupted stream of adverts triggers in-memory trimming before the next save")
+    func burstUnderPressure() throws {
+        let now = Date()
+        let directory = HeardNodeDirectory(fileURL: nil)
+        func record(_ number: Int) throws {
+            var data = Data(repeating: 0, count: 100)
+            data[0] = UInt8(number >> 8)
+            data[1] = UInt8(truncatingIfNeeded: number)
+            data.append(0x82)
+            data.append(contentsOf: "Relay".utf8)
+            let advert = try #require(AdvertRecord(payload: data))
+            directory.record(advert, at: number < 101 ? now.addingTimeInterval(-30 * 86400) : now)
+        }
+        for i in 0..<5100 { try record(i) }
+        #expect(directory.entries.count == 5100)
+        let previousRevision = directory.revision
+        try record(5100)
+        #expect(directory.entries.count == 5000)
+        #expect(directory.entries.values.allSatisfy { $0.lastHeard == now })
+        #expect(directory.revision > previousRevision)
+    }
+}

@@ -16,6 +16,7 @@ struct LineOfSightView: View {
     @State private var frequencyMHz: Double = 915
     @State private var txHeight: Double = 2
     @State private var rxHeight: Double = 2
+    @State private var terrain: TerrainProfile?
     @State private var result: LineOfSightResult?
     @State private var isLoading = false
     @State private var errorText: String?
@@ -23,16 +24,42 @@ struct LineOfSightView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Link Parameters") {
+                Section {
                     LabeledContent("Distance", value: GeoMath.formattedDistance(GeoMath.distanceMeters(from, to)))
                     HStack { Text("Frequency (MHz)"); Spacer(); TextField("", value: $frequencyMHz, format: .number).multilineTextAlignment(.trailing).frame(width: 80) }
                     HStack { Text("My antenna height (m)"); Spacer(); TextField("", value: $txHeight, format: .number).multilineTextAlignment(.trailing).frame(width: 80) }
                     HStack { Text("\(contactName) antenna height (m)"); Spacer(); TextField("", value: $rxHeight, format: .number).multilineTextAlignment(.trailing).frame(width: 80) }
-                    Button(isLoading ? "Analyzing…" : "Analyze") { Task { await analyze() } }
+                    if let terrain, terrain.matches(from, to) {
+                        LabeledContent("Open-Meteo terrain", value: terrain.fetchedAt.formatted())
+                        LabeledContent("Elevation samples", value: String(terrain.elevations.count))
+                        Button("Recalculate Offline") {
+                            result = try? LineOfSightCalculator.recalculate(terrain, frequencyMHz: frequencyMHz,
+                                                                          txHeightM: txHeight, rxHeightM: rxHeight)
+                            errorText = result == nil ? String(localized: "Check the frequency and antenna heights.") : nil
+                        }
+                        Text("Uses the terrain from this sheet until you close it. Offline map tiles contain no elevation profile.")
+                            .font(.caption)
+                    }
+                    Button(isLoading ? "Analyzing…" : "Analyze Online") { Task { await analyze() } }
                         .disabled(isLoading)
+                } header: {
+                    Text("Link Parameters")
+                } footer: {
+                    // Shown before the request: `from` is the phone's own
+                    // position, sent to Open-Meteo at full precision, and
+                    // Open-Meteo keeps request logs for up to 90 days
+                    // (open-meteo.com/en/terms). The host manifest declares
+                    // precise location for app functionality.
+                    Text("Analyze Online sends your location and \(contactName)'s location to Open-Meteo (open-meteo.com) to look up terrain heights. Open-Meteo keeps server logs for up to 90 days.")
                 }
 
-                if let result {
+                .disabled(isLoading)
+                .onChange(of: [frequencyMHz, txHeight, rxHeight, from.latitude, from.longitude, to.latitude, to.longitude]) {
+                    result = nil
+                    errorText = nil
+                }
+
+                if let result, result.terrain.matches(from, to) {
                     Section(result.isClear ? "Clear line of sight" : "Obstructed") {
                         Chart(result.samples) { sample in
                             LineMark(x: .value("Distance", sample.distanceMeters), y: .value("Ground", sample.groundElevationMeters))
@@ -63,12 +90,17 @@ struct LineOfSightView: View {
     }
 
     private func analyze() async {
+        guard !isLoading else { return }
         isLoading = true
+        result = nil
         errorText = nil
         do {
             result = try await LineOfSightCalculator.analyze(
                 from: from, to: to, frequencyMHz: frequencyMHz, txHeightM: txHeight, rxHeightM: rxHeight
             )
+            terrain = result?.terrain
+        } catch LineOfSightError.invalidParameters {
+            errorText = String(localized: "Check the frequency and antenna heights.")
         } catch {
             errorText = "Could not fetch elevation data: \(error.userMessage)"
         }

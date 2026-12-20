@@ -71,6 +71,13 @@ struct RootView: View {
     @State private var windowInsets = EdgeInsets()
     @State private var windowWidth: CGFloat = 0
     @State private var columnVisibility = NavigationSplitViewVisibility.automatic
+    /// The person closed the sidebar on the unfolded Duo; see
+    /// applyNarrowSidebarVisibility.
+    @State private var sidebarDismissedByUser = false
+    @State private var settingSidebarVisibility = false
+    /// The person slid the sidebar out while it was hidden; the next
+    /// section pick slides it away again.
+    @State private var sidebarOpenedByUser = false
 
     private var isLocked: Bool { hub.appLock.isEnabled && !hub.appLock.isUnlocked }
 
@@ -110,7 +117,12 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             hub.appLock.lock()
         }
-        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: .swiftMeshReadThroughEnd)) { note in
+            guard let profile = note.object as? String else { return }
+            hub.readThroughEnd(profileID: profile)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { note in
+            guard note.affectsStatusSnapshots else { return }
             hub.storeDidChange(modelContext: modelContext)
         }
         .onChange(of: scenePhase) { _, newPhase in
@@ -224,15 +236,23 @@ struct RootView: View {
         .environment(\.windowHasSideStatusColumn, isSideStatusColumn(windowInsets))
         .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { windowInsets = $0 }
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { windowWidth = $0 }
+        .onChange(of: selectedTab) { _, _ in applyNarrowSidebarVisibility() }
+        .onChange(of: isUnfoldedDuo) { _, _ in applyNarrowSidebarVisibility() }
+        .onChange(of: isNarrowWideScreen) { _, _ in applyNarrowSidebarVisibility() }
+        .onChange(of: columnVisibility) { old, visibility in sidebarVisibilityChanged(from: old, to: visibility) }
+        .onAppear { applyNarrowSidebarVisibility() }
         #endif
         .safeAreaInset(edge: .top, spacing: 0) {
-            if AppModelContainer.isUsingInMemoryFallback {
-                Label("SwiftMesh couldn't open its saved data. Nothing will be kept after you quit, and new messages are being left on your radio until the next launch. Restart the app; if this keeps happening, use Settings > Report a Problem.", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.white)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red)
+            VStack(spacing: 0) {
+                if AppModelContainer.isUsingInMemoryFallback {
+                    Label("SwiftMesh couldn't open its saved data. Nothing will be kept after you quit, and new messages are being left on your radio until the next launch. Restart the app; if this keeps happening, use Settings > Report a Problem.", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.white)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red)
+                }
+                if let selectedConnection { SyncProgressBanner(connection: selectedConnection) }
             }
         }
     }
@@ -245,7 +265,7 @@ struct RootView: View {
         .frame(minWidth: 700, idealWidth: 960, minHeight: 500, idealHeight: 680)
         #endif
         .sheet(isPresented: $showingScanner) { DeviceScannerView { selection = $0.id } }
-        .sheet(isPresented: $showingSettings) { AppSettingsView() }
+        .settingsPresentation($showingSettings)
         .sheet(isPresented: $showingWiFiConnection) { WiFiConnectionView { selection = $0.id } }
         .onAppear { if selection == nil { selection = hub.preferredConnectionID ?? hub.connections.first?.id } }
         .onChange(of: hub.connections.map(\.id)) { _, ids in
@@ -288,7 +308,7 @@ struct RootView: View {
                     }
                 }
             } else if let connection = selectedConnection {
-                DeviceWorkspaceView(connection: connection)
+                DeviceWorkspaceView(connection: connection, selectedTab: $selectedTab)
                     .id(connection.id)
                     .withStatusBar { compact in
                         ConnectionStatusBar(connection: connection, compact: compact, showingSettings: $showingSettings, selection: $selection, showingScanner: $showingScanner, showingWiFiConnection: $showingWiFiConnection)
@@ -309,7 +329,7 @@ struct RootView: View {
             Task { _ = await DeviceHub.sendForegroundAdvertisement(flood: true) }
         }
         .sheet(isPresented: $showingScanner) { DeviceScannerView { selection = $0.id } }
-        .sheet(isPresented: $showingSettings) { AppSettingsView() }
+        .settingsPresentation($showingSettings)
         .sheet(isPresented: $showingWiFiConnection) { WiFiConnectionView { selection = $0.id } }
     }
 
@@ -356,7 +376,6 @@ struct RootView: View {
                     ForEach(WorkspaceTab.order(from: tabOrderRaw)) { tab in
                         Button {
                             selectedTab = tab
-                            closeSidebarIfDrawer()
                         } label: {
                             HStack {
                                 sidebarTabLabel(tab, connection: connection)
@@ -409,6 +428,7 @@ struct RootView: View {
         // dragging its divider wider when they need more room.
         .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
         #endif
+        #if os(iOS)
         .toolbar {
             ToolbarItem {
                 Menu {
@@ -430,6 +450,14 @@ struct RootView: View {
                 }
             }
         }
+        #else
+        // Mac: Add Device at the foot of the sidebar, like Mail's and
+        // Finder's add buttons. In the toolbar it fell into the » overflow
+        // menu. Settings is SwiftMesh > Settings… (⌘,).
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            MacSidebarFooter(showingScanner: $showingScanner, showingWiFiConnection: $showingWiFiConnection)
+        }
+        #endif
         .overlay {
             if hub.connections.isEmpty {
                 ContentUnavailableView {
@@ -448,28 +476,79 @@ struct RootView: View {
         .onReceive(NotificationCenter.default.publisher(for: .swiftMeshWidgetSendAdvertisement)) { _ in
             Task { _ = await DeviceHub.sendForegroundAdvertisement(flood: true) }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .swiftMeshConnectSelectedDevice)) { _ in
+            if let selectedConnection { hub.connect(selectedConnection) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .swiftMeshDisconnectSelectedDevice)) { _ in
+            if let selectedConnection { Task { await selectedConnection.disconnect() } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .swiftMeshAddWiFiDevice)) { _ in
+            showingWiFiConnection = true
+        }
     }
 
     /// On a narrower wide screen (the unfolded iPhone Duo, iPad portrait)
-    /// the sidebar is a drawer slid over the screen, and it stayed open
-    /// after picking a section. There, picking one closes it; a wide iPad,
-    /// where the sidebar sits beside the screen for good, keeps it.
-    private func closeSidebarIfDrawer() {
+    /// the sidebar stays beside the screen and stays open when a section is
+    /// picked, unless the person closes it, which then sticks. The Map is
+    /// the exception: it starts with the sidebar hidden, for the map's sake,
+    /// and opening it there slides it over the map (DrawerSidebarStyle).
+    /// If the person slides the sidebar out themselves (it was hidden, on
+    /// the Map or after closing it), picking a section slides it away again.
+    private func applyNarrowSidebarVisibility() {
         #if os(iOS)
         guard isNarrowWideScreen else { return }
+        guard isUnfoldedDuo else {
+            // iPad portrait: the sidebar is a drawer over the screen, and
+            // it closes once a section is picked (it used to stay open).
+            // Chats and Contacts keep their list column.
+            let wanted: NavigationSplitViewVisibility = (selectedTab == .chats || selectedTab == .contacts) ? .doubleColumn : .detailOnly
+            DispatchQueue.main.async { withAnimation { columnVisibility = wanted } }
+            return
+        }
+        let retract = sidebarOpenedByUser || selectedTab == .map || sidebarDismissedByUser
+        sidebarOpenedByUser = false
+        let wanted: NavigationSplitViewVisibility = retract ? .detailOnly : .all
         // A runloop turn later: going between Chats/Contacts (three
         // columns) and any other section swaps the split view, and set in
-        // the same update the new one ignored it and kept the sidebar open.
+        // the same update the new one ignored it.
         DispatchQueue.main.async {
-            withAnimation {
-                columnVisibility = (selectedTab == .chats || selectedTab == .contacts) ? .doubleColumn : .detailOnly
-            }
+            guard columnVisibility != wanted else { return }
+            settingSidebarVisibility = true
+            withAnimation { columnVisibility = wanted }
+            DispatchQueue.main.async { settingSidebarVisibility = false }
         }
         #endif
     }
 
+    /// Notes when the person (not applyNarrowSidebarVisibility) closes the
+    /// sidebar, or slides it out while it was hidden.
+    /// Only real hidden/shown flips count: the split view also rewrites
+    /// the value itself (e.g. swapping to Chats' three columns), and that
+    /// mustn't look like the person sliding it out.
+    private func sidebarVisibilityChanged(from old: NavigationSplitViewVisibility, to visibility: NavigationSplitViewVisibility) {
+        guard isUnfoldedDuo, !settingSidebarVisibility else { return }
+        let wasHidden = old == .detailOnly
+        let isHidden = visibility == .detailOnly
+        guard wasHidden != isHidden else { return }
+        if isHidden {
+            sidebarOpenedByUser = false
+            if selectedTab != .map { sidebarDismissedByUser = true }
+        } else {
+            sidebarOpenedByUser = true
+        }
+    }
+
     private var isNarrowWideScreen: Bool {
         windowWidth > 0 && windowWidth < 1_000
+    }
+
+    /// The unfolded iPhone Duo: a narrow wide screen whose system status
+    /// bar is a column down the side (see WorkspaceChrome). The stay-open
+    /// sidebar is for it alone: on iPad portrait, which is also "narrow",
+    /// a docked sidebar squeezed Diagnostics and Device into ~450 pt, and
+    /// Chats/Contacts lose their side-by-side columns.
+    private var isUnfoldedDuo: Bool {
+        isNarrowWideScreen && isSideStatusColumn(windowInsets)
     }
 
     /// Chats and Contacts get a third column on iPad and the unfolded
@@ -479,7 +558,12 @@ struct RootView: View {
     @ViewBuilder
     private var sidebarSplitView: some View {
         #if os(iOS)
-        if (selectedTab == .chats || selectedTab == .contacts),
+        // Not on a narrower wide screen (unfolded Duo, iPad portrait): with
+        // three columns there the split view overrides a request to show the
+        // sidebar (.all) back to .doubleColumn, since all three don't fit,
+        // so the sidebar couldn't stay open. Two columns there, with the
+        // list and conversation stacked in the detail.
+        if (selectedTab == .chats || selectedTab == .contacts), !isUnfoldedDuo,
            let connection = selectedConnection, let services = hub.services(for: connection) {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebar
@@ -495,15 +579,16 @@ struct RootView: View {
                 }
             }
             .onChange(of: selection) { detailSelection = WorkspaceDetailSelection() }
+            .modifier(NarrowSplitViewStyle(isNarrow: isNarrowWideScreen, isDocked: isUnfoldedDuo, isMap: false))
         } else {
             NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebar
             } detail: {
                 detail
             }
-            // Over the screen, not beside it, where the sidebar is a drawer;
-            // docked, it squeezed Diagnostics and Device into ~450 pt.
-            .modifier(DrawerSidebarStyle(isDrawer: isNarrowWideScreen))
+            // Beside the screen, so it can stay open; over it on the Map,
+            // where it starts hidden and the map keeps its full width.
+            .modifier(NarrowSplitViewStyle(isNarrow: isNarrowWideScreen, isDocked: isUnfoldedDuo, isMap: selectedTab == .map))
         }
         #else
         NavigationSplitView {
@@ -526,11 +611,22 @@ struct RootView: View {
                         PairingRecoveryBanner(connection: connection)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    #if os(macOS)
+                    .navigationSubtitle(macConnectionSubtitle(connection))
+                    #endif
             } else {
                 ContentUnavailableView("No services", systemImage: "exclamationmark.triangle")
             }
         } else {
+            #if os(macOS)
+            if hub.connections.isEmpty {
+                MacWelcomeView(showingScanner: $showingScanner, showingWiFiConnection: $showingWiFiConnection)
+            } else {
+                ContentUnavailableView("Select a device", systemImage: "point.3.connected.trianglepath.dotted")
+            }
+            #else
             ContentUnavailableView("Select a device", systemImage: "point.3.connected.trianglepath.dotted")
+            #endif
         }
     }
 
@@ -737,7 +833,8 @@ struct ActionToast: View {
             .modifier(ToastBackground())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(message). Tap to dismiss.")
+        .accessibilityLabel(Text(verbatim: message))
+        .accessibilityHint("Dismiss")
     }
 }
 
@@ -833,7 +930,7 @@ private struct ConnectionStatusBar: View {
     /// change. A `fetchCount` is a `SELECT COUNT(*)`; it re-runs on each
     /// save notification, which is the same cadence `@Query` refreshed at.
     @State private var unreadCount = 0
-    @State private var unreadRefreshTask: Task<Void, Never>?
+    @State private var unreadRefresh = UnreadRefresh()
     @State private var pendingRemoval: DeviceConnection?
     /// A toolbar button holding the menu, used where the strip isn't shown
     /// (see WorkspaceChrome); otherwise the full strip.
@@ -861,17 +958,20 @@ private struct ConnectionStatusBar: View {
         .animation(.easeInOut(duration: 0.4), value: connection.state)
         .removeDeviceConfirmation($pendingRemoval)
         .onAppear { refreshUnreadCount() }
-        .onChange(of: connection.profileID) { _, _ in refreshUnreadCount() }
-        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { _ in
-            // Several saves land per message; one count a moment later
-            // covers them all.
-            unreadRefreshTask?.cancel()
-            unreadRefreshTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(300))
-                guard !Task.isCancelled else { return }
-                refreshUnreadCount()
-            }
+        .onChange(of: connection.profileID) { _, _ in
+            unreadRefresh.cancel()
+            refreshUnreadCount()
         }
+        .onReceive(NotificationCenter.default.publisher(for: .swiftMeshReadThroughEnd)) { note in
+            guard note.object as? String == connection.profileID else { return }
+            unreadRefresh.cancel()
+            refreshUnreadCount()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)) { note in
+            guard note.affectsUnreadCounts else { return }
+            unreadRefresh.schedule(after: .milliseconds(300)) { refreshUnreadCount() }
+        }
+        .onDisappear { unreadRefresh.cancel() }
     }
 
     /// The strip's menu as a toolbar button: the status icon in the
@@ -936,13 +1036,6 @@ private struct ConnectionStatusBar: View {
                         .background(Color.accentColor.opacity(0.12), in: Capsule())
                 }
             }
-            // Separate View type, not a computed property spliced in here —
-            // connection.syncProgress ticks on every contact/message
-            // received during the catch-up window, and reading it directly
-            // in THIS body would force the whole status bar (menu, unread
-            // badge, radio/hardware lines) to re-evaluate on every tick.
-            // See DeviceTabView's identical fix for the full writeup.
-            SyncProgressRow(connection: connection)
             // Line 2: radio parameters + hardware identity (only once selfInfo loads)
             if let selfInfo = connection.selfInfo {
                 HStack {
@@ -1132,23 +1225,19 @@ private struct ConnectionStatusBar: View {
     }
 }
 
-/// Shows the initial contact/message catch-up after connecting or
-/// reconnecting. Before this, "Connected" gave no indication anything was
-/// happening until messages started appearing in a chat — reported live:
-/// "you have no idea what it's doing." Contacts have a real reported total
-/// from the device (the `contactsStart` packet), so that gets a determinate
-/// bar; the message drain has no such total in the protocol (it's a strict
-/// one-at-a-time request/response until `.noMoreMessages`), so that's a
-/// live count next to an indeterminate spinner instead — still proof of
-/// life, just not a fraction. Disappears on its own once both finish; see
-/// `DeviceConnection.trackInitialSync` for why it can't resurface later for
-/// an ordinary single incoming message.
-private struct SyncProgressRow: View {
+/// Kept separate so progress updates redraw only the banner.
+struct SyncProgressBanner: View {
     let connection: DeviceConnection
 
     var body: some View {
         let progress = connection.syncProgress
-        if connection.state == .connected, progress.isActive {
+        if connection.hasUnsavedIncomingMessages {
+            Label("Incoming messages could not be saved. Keep the app open while it retries.", systemImage: "exclamationmark.triangle.fill")
+                .font(.subheadline)
+                .padding(8)
+                .frame(maxWidth: .infinity)
+                .background(.regularMaterial)
+        } else if connection.state == .connected, progress.isActive {
             HStack(spacing: 8) {
                 if progress.isSyncingContacts, let total = progress.contactsTotal, total > 0 {
                     ProgressView(value: Double(progress.contactsLoaded), total: Double(total))
@@ -1157,11 +1246,17 @@ private struct SyncProgressRow: View {
                     ProgressView()
                         .controlSize(.mini)
                 }
+                Text("Syncing with radio…")
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: 4)
                 Text(progressText(progress))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .font(.caption.monospacedDigit())
             }
+            .padding(.horizontal)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
+            .background(.regularMaterial)
+            .accessibilityElement(children: .combine)
         }
     }
 
@@ -1280,6 +1375,18 @@ private struct WorkspaceChrome<Content: View, Bar: View, Banner: View>: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        // Mac: no iPhone-style strip above every screen. The connection
+        // lives in the window toolbar (status colour + menu); the device
+        // name and state are the window subtitle (macConnectionSubtitle).
+        VStack(spacing: 0) {
+            banner
+            content
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) { bar(true) }
+        }
+        #else
         VStack(spacing: hasSideStatusColumn ? 0 : 6) {
             if !hasSideStatusColumn { bar(false) }
             banner
@@ -1287,16 +1394,27 @@ private struct WorkspaceChrome<Content: View, Bar: View, Banner: View>: View {
                 .environment(\.connectionMenuButton, hasSideStatusColumn ? AnyView(bar(true)) : nil)
         }
         .onGeometryChange(for: EdgeInsets.self) { $0.safeAreaInsets } action: { insets = $0 }
+        #endif
     }
 }
 
-/// `.prominentDetail` (the sidebar slides over the screen) when `isDrawer`;
-/// the default otherwise.
-private struct DrawerSidebarStyle: ViewModifier {
-    let isDrawer: Bool
+/// On a narrower wide screen (unfolded iPhone Duo, iPad portrait):
+/// `.balanced` keeps the sidebar beside the screen, so it can stay open;
+/// on the Map, `.prominentDetail` slides it over the map instead. It has to
+/// be explicit: the default (`.automatic`) resolves to the slide-over style
+/// at this width, which also closes on every tap, so leaving it unset made
+/// the stay-open behaviour do nothing. Wider screens keep the default.
+private struct NarrowSplitViewStyle: ViewModifier {
+    let isNarrow: Bool
+    /// The unfolded Duo: sidebar beside the screen except on the Map.
+    let isDocked: Bool
+    let isMap: Bool
 
     func body(content: Content) -> some View {
-        if isDrawer {
+        if isDocked && !isMap {
+            content.navigationSplitViewStyle(.balanced)
+        } else if isNarrow {
+            // iPad portrait, and the Duo's Map: a drawer over the screen.
             content.navigationSplitViewStyle(.prominentDetail)
         } else {
             content
@@ -1348,6 +1466,33 @@ private struct PairingBannerBackground: ViewModifier {
                 .padding(.horizontal, 10)
         } else {
             content.background(.orange.opacity(0.1))
+        }
+    }
+}
+
+extension View {
+    /// The connection menu (status, Settings, add/switch device) as a
+    /// toolbar button on a tab's main screen, where the status strip is
+    /// left out (iPhone Duo's side status column, see WorkspaceChrome).
+    /// Every tab needs it: only Device had it, so Settings was unreachable
+    /// from the others. Apply inside the tab's NavigationStack.
+    func connectionMenuToolbar() -> some View {
+        modifier(ConnectionMenuToolbar())
+    }
+}
+
+private struct ConnectionMenuToolbar: ViewModifier {
+    @Environment(\.connectionMenuButton) private var connectionMenuButton
+
+    func body(content: Content) -> some View {
+        content.toolbar {
+            if let connectionMenuButton {
+                #if os(iOS)
+                ToolbarItem(placement: .topBarLeading) { connectionMenuButton }
+                #else
+                ToolbarItem(placement: .primaryAction) { connectionMenuButton }
+                #endif
+            }
         }
     }
 }

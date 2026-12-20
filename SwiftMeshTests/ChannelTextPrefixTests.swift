@@ -41,3 +41,11 @@ struct ChannelTextPrefixTests {
         #expect(!WeatherPostDetector.isWeatherPost(ChannelTextPrefix.body(of: "Base 2F: checking in")))
     }
 }
+
+extension ChannelTextPrefixTests {
+    @Test func rejectMultilineSenderLabels() {
+        for separator in ["\r", "\r\n", "\u{2028}", "\u{2029}"] {
+            #expect(ChannelTextPrefix.split("First" + separator + "Second: hello") == nil)
+        }
+    }
+}

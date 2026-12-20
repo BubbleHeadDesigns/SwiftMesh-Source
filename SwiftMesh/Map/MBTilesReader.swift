@@ -16,6 +16,7 @@
 
 import Foundation
 import SQLite3
+import Darwin
 import MapKit
 
 /// `@unchecked`: every stateful access (the sqlite3 handle and prepared
@@ -48,7 +49,9 @@ final class MBTilesReader: @unchecked Sendable {
             closeDatabase()
             return nil
         }
-        guard tableExists("tiles") else {
+        // Packs are replaced as whole files. Pin one read snapshot so a
+        // retired overlay never reopens a transaction against a changed path.
+        guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK, tableExists("tiles") else {
             closeDatabase()
             return nil
         }
@@ -98,27 +101,43 @@ final class MBTilesReader: @unchecked Sendable {
             let name = String(cString: namePtr)
             let value = String(cString: valuePtr)
             switch name {
-            case "minzoom": minZoom = Int(value)
-            case "maxzoom": maxZoom = Int(value)
+            case "minzoom": minZoom = Int(value).flatMap { (0...30).contains($0) ? $0 : nil }
+            case "maxzoom": maxZoom = Int(value).flatMap { (0...30).contains($0) ? $0 : nil }
             case "bounds": boundsString = value
             case "name": displayName = value
             default: break
             }
         }
+        if let minZoom, let maxZoom, minZoom > maxZoom {
+            self.minZoom = nil
+            self.maxZoom = nil
+        }
         guard let boundsString else { return }
         let parts = boundsString.split(separator: ",").compactMap { Double($0) }
         guard parts.count == 4 else { return }
         let (minLon, minLat, maxLon, maxLat) = (parts[0], parts[1], parts[2], parts[3])
+        guard (-180...180).contains(minLon), (-180...180).contains(maxLon), minLon < maxLon,
+              (-90...90).contains(minLat), (-90...90).contains(maxLat), minLat < maxLat else { return }
         boundingRegion = MKCoordinateRegion(
             center: CLLocationCoordinate2D(latitude: (minLat + maxLat) / 2, longitude: (minLon + maxLon) / 2),
             span: MKCoordinateSpan(latitudeDelta: max(maxLat - minLat, 0.01), longitudeDelta: max(maxLon - minLon, 0.01))
         )
     }
 
+    fileprivate var hasTiles: Bool {
+        queue.sync {
+            var statement: OpaquePointer?
+            defer { sqlite3_finalize(statement) }
+            return sqlite3_prepare_v2(db, "SELECT 1 FROM tiles WHERE length(tile_data)>0 LIMIT 1", -1, &statement, nil) == SQLITE_OK &&
+                sqlite3_step(statement) == SQLITE_ROW
+        }
+    }
+
     /// `y` is standard XYZ/slippy-map row order (what MKTileOverlayPath
     /// uses); MBTiles stores rows in TMS order (flipped), hence the flip.
     func tileData(z: Int, x: Int, y: Int) -> Data? {
-        queue.sync {
+        guard (0...30).contains(z), (0..<(1 << z)).contains(x), (0..<(1 << z)).contains(y) else { return nil }
+        return queue.sync {
             let tmsRow = (1 << z) - 1 - y
             guard let tileStatement else { return nil }
             sqlite3_reset(tileStatement)
@@ -132,5 +151,34 @@ final class MBTilesReader: @unchecked Sendable {
             let size = Int(sqlite3_column_bytes(tileStatement, 0))
             return Data(bytes: blob, count: size)
         }
+    }
+}
+
+/// Stage and validate in the destination directory. A failed copy or open
+/// leaves any existing pack and its active SQLite reader intact.
+enum OfflinePack {
+    static func install(from source: URL, to destination: URL) throws {
+        let files = FileManager.default
+        let staging = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID()).partial")
+        defer { try? files.removeItem(at: staging) }
+        try files.copyItem(at: source, to: staging)
+        try publish(staging, to: destination)
+    }
+
+    static func publish(_ staging: URL, to destination: URL) throws {
+        guard let pack = MBTilesReader(url: staging), pack.hasTiles else { throw CocoaError(.fileReadCorruptFile) }
+        // Both paths are in the same directory. Swap the directory entry,
+        // leaving in-flight SQLite reads on the original inode.
+        guard rename(staging.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+    }
+
+    // The sandbox root can change across installs. Only reopen from our own directory.
+    static func restoredURL(path: String, directory: URL) -> URL? {
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        guard !path.isEmpty, !name.isEmpty, name != "/", name != ".", name != ".." else { return nil }
+        let candidate = directory.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: candidate.path) ? candidate : nil
     }
 }

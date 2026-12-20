@@ -17,20 +17,134 @@ import Foundation
 import CoreLocation
 import Observation
 
+/// Shared by the continuous and one-shot location callbacks. Keep each
+/// coordinate, timestamp and accuracy together when callbacks arrive out of order.
+struct LocationFixCache {
+    private(set) var authorized: Bool
+    private(set) var fix: CLLocation?
+    private(set) var authorizationRevision = 0
+    private var authorizedSince: Date?
+
+    init(authorized: Bool) {
+        self.authorized = authorized
+    }
+
+    mutating func setAuthorized(_ allowed: Bool, now: Date = .now) {
+        guard authorized != allowed else { return }
+        authorized = allowed
+        authorizationRevision &+= 1
+        fix = nil
+        authorizedSince = allowed ? now : nil
+    }
+
+    mutating func receive(_ locations: [CLLocation], now: Date = .now) {
+        guard authorized else { return }
+        for candidate in locations {
+            guard CLLocationCoordinate2DIsValid(candidate.coordinate),
+                  candidate.horizontalAccuracy.isFinite, candidate.horizontalAccuracy >= 0,
+                  candidate.timestamp.timeIntervalSince(now).isFinite,
+                  candidate.timestamp.timeIntervalSince(now) <= 5,
+                  candidate.timestamp >= (authorizedSince ?? .distantPast) else { continue }
+            if let fix, fix.timestamp <= now.addingTimeInterval(5) {
+                if candidate.timestamp < fix.timestamp { continue }
+                if candidate.timestamp == fix.timestamp && candidate.horizontalAccuracy >= fix.horizontalAccuracy {
+                    continue
+                }
+            }
+            fix = candidate
+        }
+    }
+}
+
+/// Distance sorting and route history share refresh work without
+/// changing the movement filter or other continuous location users.
+struct OriginRefreshDemand {
+    private var reasons = Set<String>()
+
+    mutating func start(_ reason: String) -> Bool {
+        reasons.insert(reason).inserted && reasons.count == 1
+    }
+
+    mutating func stop(_ reason: String) -> Bool {
+        reasons.remove(reason) != nil && reasons.isEmpty
+    }
+
+    static func needsRefresh(timestamp: Date?, accuracy: Double?, now: Date) -> Bool {
+        guard let timestamp, let accuracy, (0...200).contains(accuracy) else { return true }
+        return !(-5..<80).contains(now.timeIntervalSince(timestamp))
+    }
+}
+
 @MainActor
 @Observable
 final class LocationManager: NSObject, CLLocationManagerDelegate {
     static let shared = LocationManager()
 
     private(set) var authorizationStatus: CLAuthorizationStatus
-    private(set) var currentLocation: CLLocationCoordinate2D?
+    private var cache: LocationFixCache
+    var currentLocation: CLLocationCoordinate2D? { cache.fix?.coordinate }
+    var authorizationRevision: Int { cache.authorizationRevision }
     private(set) var headingDegrees: CLLocationDirection?
     /// Accuracy radius (m) and time of the latest fix, for features that must
     /// reject imprecise or stale positions (wardriving).
-    private(set) var currentHorizontalAccuracy: CLLocationAccuracy?
-    private(set) var currentFixTimestamp: Date?
+    var currentHorizontalAccuracy: CLLocationAccuracy? { cache.fix?.horizontalAccuracy }
+    var currentFixTimestamp: Date? { cache.fix?.timestamp }
 
     private let manager = CLLocationManager()
+    // A one-shot request on the continuous manager is ignored while it
+    // is already updating. Keep the shared movement filter and wardrive
+    // mode intact, including when the operator is stationary.
+    @ObservationIgnored private lazy var originRefresh: CLLocationManager = {
+        let request = CLLocationManager()
+        request.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        request.delegate = self
+        return request
+    }()
+
+    var authorizedForOrigins: Bool {
+        cache.authorized && Self.allowsLocation(manager.authorizationStatus)
+    }
+
+    private static func allowsLocation(_ authorizationStatus: CLAuthorizationStatus) -> Bool {
+        #if os(iOS)
+        authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse
+        #else
+        authorizationStatus == .authorizedAlways
+        #endif
+    }
+
+    func refreshOrigin() {
+        guard authorizedForOrigins else { return }
+        originRefresh.requestLocation()
+    }
+
+    @ObservationIgnored private var refreshDemand = OriginRefreshDemand()
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+
+    func startOriginUpdates(reason: String) {
+        startUpdating(reason: reason)
+        guard refreshDemand.start(reason) else { return }
+        refreshTask = Task { [weak self] in
+            while !Task.isCancelled {
+                if let self {
+                    if OriginRefreshDemand.needsRefresh(timestamp: self.currentFixTimestamp,
+                                                        accuracy: self.currentHorizontalAccuracy, now: .now) {
+                        self.refreshOrigin()
+                    }
+                } else { return }
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+            }
+        }
+    }
+
+    func stopOriginUpdates(reason: String) {
+        stopUpdating(reason: reason)
+        guard refreshDemand.stop(reason) else { return }
+        refreshTask?.cancel()
+        refreshTask = nil
+        originRefresh.stopUpdatingLocation()
+    }
+
     /// Several independent features now share this one instance (own-
     /// location display, sharing, local track recording, the signal
     /// heatmap, and DeviceTabView's companion-GPS auto-update) — each
@@ -46,7 +160,9 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     private var headingReasons: Set<String> = []
 
     override init() {
-        authorizationStatus = manager.authorizationStatus
+        let initial = manager.authorizationStatus
+        authorizationStatus = initial
+        cache = LocationFixCache(authorized: Self.allowsLocation(initial))
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
@@ -90,11 +206,9 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
         bleLog("LocationManager: authorization -> \(status.rawValue)")
         Task { @MainActor in
             self.authorizationStatus = status
-            #if os(iOS)
-            let isAuthorized = status == .authorizedAlways || status == .authorizedWhenInUse
-            #else
-            let isAuthorized = status == .authorizedAlways
-            #endif
+            let isAuthorized = Self.allowsLocation(status)
+            self.cache.setAuthorized(isAuthorized)
+            if !isAuthorized { self.headingDegrees = nil }
             if isAuthorized, !self.activeReasons.isEmpty {
                 self.manager.startUpdatingLocation()
                 #if os(iOS)
@@ -107,14 +221,8 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     }
 
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        guard let last = locations.last else { return }
-        let coordinate = last.coordinate
-        let accuracy = last.horizontalAccuracy
-        let timestamp = last.timestamp
         Task { @MainActor in
-            self.currentLocation = coordinate
-            self.currentHorizontalAccuracy = accuracy
-            self.currentFixTimestamp = timestamp
+            self.cache.receive(locations)
         }
     }
 
@@ -147,7 +255,7 @@ final class LocationManager: NSObject, CLLocationManagerDelegate {
     #if os(iOS)
     nonisolated func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         let heading = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
-        Task { @MainActor in self.headingDegrees = heading }
+        Task { @MainActor in if self.authorizedForOrigins { self.headingDegrees = heading } }
     }
     #endif
 }

@@ -173,11 +173,11 @@ enum UserGuideContent {
 
             Press and hold any message to see these:
 
-            - **Reply**: starts your message with the sender's name.
+            - **Reply** inserts the sender’s name. **Quote Reply** adds a short excerpt before your draft. Review the text before sending.
             - **Copy** or **Select Text**: copy all of it, or pick just a part.
             - **Forward**: send it on to another chat, channel or room. You can edit it first.
             - **Details** and **View Path**: when it arrived, how strong the signal was, and which repeaters it came through.
-            - **Bookmark** and reactions: these stay on your device only. Other people don't see them.
+            - **React Locally** and **Bookmark** stay on your device. **Send Reaction** transmits an emoji and a short reference to a received direct or channel message. The whole channel can see a channel reaction. Other apps may show the reference as text.
             - **Resend**: send one of your own messages again.
             - **Delete**: removes it from this device only.
 
@@ -288,6 +288,11 @@ enum UserGuideContent {
             - **Measure Distance**: tap two spots to see how far apart they are.
             - **Share My Location**: lets your radio send your phone's position to others. **Show My Location** only shows it to you.
 
+            **Seeing more of the mesh** (both off unless you turn them on)
+
+            - **Use MeshCore Map for Paths**: downloads the public list of repeaters from the official MeshCore map, so hops your radio doesn't know can still be placed. Guesses are marked with a "?" and drawn as dashed lines. The list is about 20 MB and updates weekly; nothing is uploaded.
+            - **Show Mesh-Wide Traffic**: draws packets that other people's observer radios heard, so you can see paths that don't end at you. Choose where they come from in **Mesh-Wide Traffic Source**: a free public feed, or a broker you have a login for. It only receives; nothing is sent.
+
             **Maps without internet**
 
             Before heading somewhere without phone signal:
@@ -389,6 +394,8 @@ enum UserGuideContent {
             **Receiving one**
 
             Reports appear in the **Incident** tab. A MAYDAY or URGENT report always alerts you, even if that chat is muted. From the Incident tab you can acknowledge a report and mark it resolved.
+
+            On Apple Watch, the **SOS** page sends a report with your position. Hold the button to send.
             """, comment: "Body of a section of the in-app User Guide (written for beginners), in Markdown. Keep the Markdown and the on-screen names consistent with the translated app.")
         ),
         UserGuideSection(
@@ -424,7 +431,7 @@ enum UserGuideContent {
         ),
         UserGuideSection(
             id: "notifications",
-            title: String(localized: "guide.v2.notifications.title", defaultValue: "Notifications and Widgets", comment: "Title of a section of the in-app User Guide"),
+            title: String(localized: "guide.v2.notifications.title", defaultValue: "Notifications, Widgets and Apple Watch", comment: "Title of a section of the in-app User Guide"),
             systemImage: "bell.badge",
             body: String(localized: "guide.v2.notifications.body", defaultValue: """
             **Notifications**
@@ -439,9 +446,48 @@ enum UserGuideContent {
 
             Add the SwiftMesh widget to your Home Screen to see connection, battery and unread messages, with a button to send an advert. Turn on the Live Activity in **Settings → Widgets & Live Status** to see your radio on the Lock Screen and in the Dynamic Island.
 
+            **Apple Watch**
+
+            The SwiftMesh watch app works through your iPhone. Turn the Digital Crown to move between pages:
+
+            - **Chats**: read and reply with quick replies, dictation or scribble.
+            - **Nodes**: tap a radio for a compass that points to it.
+            - **Status**: your radio's battery and signal.
+            - **SOS**: send an emergency report.
+
+            Siri on the watch: say "Send a SwiftMesh message to" and a channel or contact name. Siri reads the message back before sending.
+            """, comment: "Body of a section of the in-app User Guide (written for beginners), in Markdown. Keep the Markdown and the on-screen names consistent with the translated app.")
+        ),
+        UserGuideSection(
+            id: "automation",
+            title: String(localized: "guide.v2.automation.title", defaultValue: "Shortcuts, Siri and Automations", comment: "Title of a section of the in-app User Guide"),
+            systemImage: "bolt.badge.clock",
+            body: String(localized: "guide.v2.automation.body", defaultValue: """
+            SwiftMesh works with Apple's Shortcuts app and Siri, and can act on its own when certain messages arrive.
+
             **Siri**
 
-            Ask Siri for "Mesh Status" or to "Send a SwiftMesh message".
+            Try "Send a mesh message to" and a contact's name, "Send a mesh channel message to" and a channel, "Read my mesh messages from" and a channel, "Share my location with" and a channel, "Check my mesh status" or "How many unread mesh messages". Add "in SwiftMesh" if Siri isn't sure which app you mean. Before sending, Siri reads your message back and asks.
+
+            **Shortcuts**
+
+            In the Shortcuts app, search for SwiftMesh. You'll find:
+
+            - **Send Mesh Message** and **Send Mesh Channel Message**: each has **Confirm Before Sending**, on by default. Turn it off in a shortcut that runs on its own.
+            - **Get Recent Mesh Messages**: the latest messages in a channel or conversation, with the text, sender and time, for the next action to use. Choose **Unread Only** if you want.
+            - **Share My Location on the Mesh**, **Connect Mesh Radio**, **Disconnect Mesh Radio** and **Open Mesh Conversation**.
+            - **Send Mesh Advertisement**, **Is Mesh Connected**, **Check Mesh Status** and **Analyze Mesh Health**.
+
+            Sending needs your radio connected. If SwiftMesh isn't running, the shortcut asks to open it and waits for the radio.
+
+            **Message Automations**
+
+            Shortcuts can't start when a mesh message arrives, so SwiftMesh does that part. In **Settings → Notifications & Feedback → Message Automations**, make a rule:
+
+            1. **When a message arrives** from a certain node (**Name Is** or **Name Contains**), in a certain conversation, or containing a word.
+            2. **Then** **Alert Me** (even if that chat is muted) and/or **Run Shortcut** with the name of a shortcut. The message text is passed to it.
+
+            On a Mac the shortcut runs straight away. On iPhone and iPad it runs at once while SwiftMesh is open; otherwise you get an alert, and tapping it runs the shortcut. On a channel, the name a rule matches is whatever the sender typed, so anyone could use it.
             """, comment: "Body of a section of the in-app User Guide (written for beginners), in Markdown. Keep the Markdown and the on-screen names consistent with the translated app.")
         ),
         UserGuideSection(
@@ -460,11 +506,11 @@ enum UserGuideContent {
             SwiftMesh keeps your messages on this device. To keep a copy:
 
             1. Go to **Settings → Data Management**.
-            2. Tap **Export App Backup** and save the file somewhere safe, such as Files or iCloud Drive.
+            2. Tap **Export App Backup**, enter and confirm a password of at least 12 characters, then save the file. Keep the password separately. SwiftMesh cannot recover it.
 
             The backup includes your contacts, channels, messages and settings. **It contains your channel keys, so keep it private.** It never contains your radio's identity key or repeater passwords.
 
-            To move to a new phone, use **Restore App Backup** there.
+            Use **Restore App Backup** on the destination device. Enter the password, review the summary and confirm replacement only if you want to replace local data. Older unencrypted backups still open without a password.
 
             **Help**
 

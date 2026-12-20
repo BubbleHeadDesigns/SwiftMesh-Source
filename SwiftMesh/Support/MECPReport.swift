@@ -80,6 +80,15 @@ struct MECPReport: Equatable {
     let codes: [String]
     let freetext: String
 
+    /// A delayed handoff can replay a resolved emergency or an obsolete reply.
+    static func canQueueFromWatch(_ text: String) -> Bool {
+        parse(text.trimmingCharacters(in: .whitespacesAndNewlines)) == nil
+    }
+
+    static func usableWatchFix(timestamp: Date, accuracy: Double, now: Date = .now) -> Bool {
+        (0...60).contains(now.timeIntervalSince(timestamp)) && (0...100).contains(accuracy)
+    }
+
     var isDrill: Bool { codes.contains { MECPCode.isDrill($0) } }
 
     /// A reply to another report (an acknowledgement or beacon control),

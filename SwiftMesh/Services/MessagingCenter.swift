@@ -35,10 +35,14 @@ private let messagingLogger = Logger(subsystem: "dev.swiftmesh.mesh", category: 
 
 @MainActor
 final class MessagingCenter {
+    var onInitialSyncProgress: (MeshCoreSession, Int?) -> Void = { _, _ in }
     private var eventsTask: Task<Void, Never>?
     private var scheduledSendTask: Task<Void, Never>?
+    weak var routeConnection: DeviceConnection?
     private weak var session: MeshCoreSession?
+    private let saveIncomingChanges: (ModelContext) throws -> Void
     private let modelContext: ModelContext
+    let peerMedia = PeerMediaDownload()
     private let images = ImageTransferService()
     private(set) var deviceProfileID: String = ""
     private(set) var selfDisplayName: String = ""
@@ -61,12 +65,31 @@ final class MessagingCenter {
     /// Set once the session is connected and auto-fetch is running; see
     /// fireDueScheduledMessages().
     private var isReadyForScheduledSends = false
+    private var checkingSchedules = false
+    private var outbound: [UUID: Task<Void, Never>] = [:]
+
+    private func interruptOutbound() {
+        guard !outbound.isEmpty else { return }
+        for task in outbound.values { task.cancel() }
+        outbound.removeAll()
+        failOrphanedSends()
+    }
+
+    private var checkingRetries: Set<UUID> = []
     /// While draining a reconnect backlog, incoming-message saves and
     /// status-surface refreshes are coalesced and flushed every
     /// `catchUpBatchSize` messages instead of once per message — each save
     /// otherwise triggers a store-change notification that re-runs every
     /// open @Query and list on the main thread.
-    private var isBatchingCatchUp = false
+    private weak var catchUpSession: MeshCoreSession?
+    private var isBatchingCatchUp: Bool { catchUpSession != nil }
+    var onMessageSaveFailureChanged: (Bool) -> Void = { _ in }
+    private var saveRetryTask: Task<Void, Never>?
+    private var hasMessageSaveFailure = false {
+        didSet {
+            if oldValue != hasMessageSaveFailure { onMessageSaveFailureChanged(hasMessageSaveFailure) }
+        }
+    }
     private var catchUpSaveNeeded = false
     private var catchUpStatusUpdateNeeded = false
     private static let catchUpBatchSize = 25
@@ -159,15 +182,20 @@ final class MessagingCenter {
         )
     }
 
-    init(modelContext: ModelContext, onStatusSurfaceNeedsUpdate: @escaping @MainActor () -> Void = {}) {
+    init(modelContext: ModelContext, saveIncomingChanges: @escaping (ModelContext) throws -> Void = { try $0.save() }, onStatusSurfaceNeedsUpdate: @escaping @MainActor () -> Void = {}) {
+        self.saveIncomingChanges = saveIncomingChanges
         self.modelContext = modelContext
         self.onStatusSurfaceNeedsUpdate = onStatusSurfaceNeedsUpdate
     }
 
     func attach(session: MeshCoreSession, deviceProfileID: String, selfName: String) {
+        interruptOutbound()
+        images.reset()
+        peerMedia.reset()
         eventsTask?.cancel()
         scheduledSendTask?.cancel()
         self.session = session
+        peerMedia.attach(session, profile: deviceProfileID, context: modelContext)
         self.deviceProfileID = deviceProfileID
         self.selfDisplayName = selfName
         rawRepeatsAwaitingEcho.removeAll()
@@ -218,6 +246,12 @@ final class MessagingCenter {
             self.suppressionStartedAt = .now
             self.suppressedMessageCount = 0
             await self.drainQueuedMessages(session: session)
+            // The final partial batch can fail after the radio reports an empty queue.
+            // Wait for its retry before enabling the live fetcher.
+            while self.hasMessageSaveFailure, self.session === session {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            guard !Task.isCancelled, self.session === session else { return }
             self.scheduleReconnectNotifDebounce()
             // Subscribe BEFORE enabling auto-fetch. The drain above handles
             // its own getMessage() results directly (which is why this
@@ -247,6 +281,7 @@ final class MessagingCenter {
             // listening, and the device sends each only once. Drain once more
             // now that these subscriptions will receive the results as events.
             await session.requestMessageDrain()
+            guard !Task.isCancelled, self.session === session else { return }
             self.isReadyForScheduledSends = true
             await self.fireDueScheduledMessages()
             // Two streams read concurrently: RX-log entries on their own
@@ -255,9 +290,15 @@ final class MessagingCenter {
             // checker.) Cancelling this task ends the message loop, which
             // then cancels the RX-log reader.
             let rxLogReader = Task { @MainActor [weak self] in
-                for await event in rxLogStream { self?.handle(event) }
+                for await event in rxLogStream {
+                    guard !Task.isCancelled, self?.session === session else { break }
+                    self?.handle(event)
+                }
             }
-            for await event in messageStream { self.handle(event) }
+            for await event in messageStream {
+                guard !Task.isCancelled, self.session === session else { break }
+                self.handle(event)
+            }
             rxLogReader.cancel()
         }
     }
@@ -287,7 +328,15 @@ final class MessagingCenter {
         try? modelContext.save()
     }
 
+    private func canFinish(_ message: PersistedMessage, session: MeshCoreSession) -> Bool {
+        !Task.isCancelled && self.session === session && message.modelContext === modelContext &&
+            !message.isDeleted && message.deviceProfileID == deviceProfileID && message.deliveryStatus == .sending
+    }
+
     func detach() {
+        interruptOutbound()
+        images.reset()
+        peerMedia.reset()
         eventsTask?.cancel()
         eventsTask = nil
         scheduledSendTask?.cancel()
@@ -296,32 +345,56 @@ final class MessagingCenter {
         session = nil
     }
 
-    /// Fires any ScheduledMessage whose time has come, for this device
-    /// profile only. "Sent" means handed to the normal sendDirect/
-    /// sendRoom/sendChannel path, which already has its own retry/outbox
-    /// handling — a message this can't resolve a target for (e.g. the
-    /// saved contact was since deleted) is dropped rather than retried
-    /// forever against a target that no longer exists.
+    /// An unresolved or rejected send stays pending until cancellation or
+    /// expiration. A successful handoff consumes the schedule in the same
+    /// transaction that creates its outgoing row, before any radio work.
     private func fireDueScheduledMessages() async {
         // Not before the session is up. attach() runs before the handshake,
         // so messages that came due while offline used to fire into a
         // transport that wasn't connected yet, fail, and be deleted.
-        guard isReadyForScheduledSends else { return }
-        let profileID = deviceProfileID
-        let now = Date.now
-        let descriptor = FetchDescriptor<ScheduledMessage>(predicate: #Predicate {
-            $0.deviceProfileID == profileID && $0.scheduledAt <= now
-        })
-        guard let due = try? modelContext.fetch(descriptor), !due.isEmpty else { return }
+        guard isReadyForScheduledSends, let session, !checkingSchedules else { return }
+        checkingSchedules = true
+        defer { checkingSchedules = false }
+        let profile = deviceProfileID
+        guard let due = try? ScheduledMessage.due(in: modelContext, profile: deviceProfileID, at: .now),
+              !due.isEmpty else { return }
         for scheduled in due {
-            // With the session up, a send that can't be queued means the
-            // target is gone (deleted contact/room), so it's dropped. If the
-            // session dropped mid-loop, keep the rest for the next attempt.
-            if send(text: scheduled.text, toThreadID: scheduled.threadID) || session != nil && isReadyForScheduledSends {
-                modelContext.delete(scheduled)
+            guard !Task.isCancelled, self.session === session, isReadyForScheduledSends,
+                  deviceProfileID == profile else { return }
+            guard scheduled.modelContext === modelContext, !scheduled.isDeleted else { continue }
+            if scheduled.threadID.hasPrefix("channel:") {
+                let id = scheduled.id
+                let thread = scheduled.threadID
+                guard let index = UInt8(thread.dropFirst("channel:".count)),
+                      let expected = scheduled.channelFingerprint,
+                      await ChannelDestination.verify(expected, in: modelContext, profile: profile,
+                          index: index, read: { try await session.getChannel(index: $0) }),
+                      self.session === session, deviceProfileID == profile, isReadyForScheduledSends,
+                      scheduled.modelContext === modelContext, !scheduled.isDeleted,
+                      scheduled.id == id, scheduled.threadID == thread,
+                      scheduled.channelFingerprint == expected else { continue }
+            }
+            // A radio read can suspend this whole batch. Even a later DM
+            // may have been cancelled in another context or just expired.
+            guard !Task.isCancelled, scheduled.deliveryState(at: .now) == .due else { continue }
+            send(text: scheduled.text, toThreadID: scheduled.threadID, scheduledID: scheduled.id)
+        }
+    }
+
+    private func stage(_ row: PersistedMessage, scheduledID: UUID?) -> PersistedMessage? {
+        if let scheduledID {
+            do {
+                let queue = ScheduledMessageQueue(container: modelContext.container)
+                let id = try queue.handoff(id: scheduledID, outgoing: row, at: .now)
+                return modelContext.model(for: id) as? PersistedMessage
+            } catch {
+                bleLog("Scheduled send handoff rejected")
+                return nil
             }
         }
+        modelContext.insert(row)
         try? modelContext.save()
+        return row
     }
 
     /// Routes free-text to whichever send path its ChatThread-formatted
@@ -333,17 +406,17 @@ final class MessagingCenter {
     /// direct send can still fail later over the air; this only reports
     /// whether there was a session and a resolvable target at all.
     @discardableResult
-    private func send(text: String, toThreadID threadID: String) -> Bool {
+    private func send(text: String, toThreadID threadID: String, scheduledID: UUID? = nil) -> Bool {
         if threadID.hasPrefix("channel:"), let index = UInt8(threadID.dropFirst("channel:".count)) {
-            return sendChannel(text: text, channelIndex: index) != nil
+            return sendChannel(text: text, channelIndex: index, scheduledID: scheduledID) != nil
         } else if threadID.hasPrefix("direct:") {
             let peerHex = String(threadID.dropFirst("direct:".count))
             guard let contact = fetchContact(exactHex: peerHex) else { return false }
-            return sendDirect(text: text, toContact: contact) != nil
+            return sendDirect(text: text, toContact: contact, scheduledID: scheduledID) != nil
         } else if threadID.hasPrefix("room:") {
             let roomHex = String(threadID.dropFirst("room:".count))
             guard let room = fetchContact(exactHex: roomHex) else { return false }
-            return sendRoom(text: text, toRoom: room) != nil
+            return sendRoom(text: text, toRoom: room, scheduledID: scheduledID) != nil
         }
         return false
     }
@@ -485,43 +558,84 @@ final class MessagingCenter {
 
     // MARK: - Sending
 
-    /// Sends a direct message, with automatic retry (Must: "Automatic retry")
-    /// via the package's own `sendMessageWithRetry`.
-    func sendDirect(text: String, toContact contact: PersistedContact) -> PersistedMessage? {
-        guard let session, MeshMessageLimits.isWithinLimit(text) else { return nil }
-        let message = PersistedMessage(
+    func sendDirect(text: String, toContact contact: PersistedContact, scheduledID: UUID? = nil) -> PersistedMessage? {
+        sendAcknowledged(text: text, to: contact, kind: .direct, scheduledID: scheduledID)
+    }
+
+    /// Room servers use the same ACK protocol but a separate transcript.
+    func sendRoom(text: String, toRoom room: PersistedContact, scheduledID: UUID? = nil) -> PersistedMessage? {
+        sendAcknowledged(text: text, to: room, kind: .room, scheduledID: scheduledID)
+    }
+
+    func announceMedia(_ attachment: any OutgoingMedia, contact: PersistedContact, target: MediaTarget,
+                       expectedSession: MeshCoreSession) async -> Bool {
+        let sharing = peerMedia.sharing
+        guard let session, session === expectedSession, deviceProfileID == target.profile,
+              sharing.messageID == nil, target.valid(in: modelContext),
+              (try? await target.verify(session)) != nil else { return false }
+        let requestMagic = attachment.kind.requestMagic
+        let stream = await session.events(filter: .eventType { event in
+            if case .rawData(let raw) = event { return raw.payload.first == requestMagic }
+            return false
+        })
+        guard !Task.isCancelled, self.session === session, sharing.messageID == nil,
+              contact.modelContext === modelContext, !contact.isDeleted, !contact.isBlocked,
+              Data(hexString: contact.publicKeyHex) == target.peer, target.valid(in: modelContext),
+              let message = sendAcknowledged(text: attachment.announcement, to: contact, kind: .direct,
+                                             scheduledID: nil, media: target) else { return false }
+        sharing.cache(attachment, message: message, target: target, session: session, context: modelContext, stream: stream)
+        return true
+    }
+
+    private func sendAcknowledged(text: String, to contact: PersistedContact, kind: MessageKind,
+                                  scheduledID: UUID?, media: MediaTarget? = nil) -> PersistedMessage? {
+        guard let session, MeshMessageLimits.isWithinLimit(text), contact.deviceProfileID == deviceProfileID,
+              !contact.isDeleted, let destination = Data(hexString: contact.publicKeyHex),
+              destination.count == 32 else { return nil }
+        let draft = PersistedMessage(
             deviceProfileID: deviceProfileID,
-            kind: .direct,
+            kind: kind,
             peerPublicKeyHex: contact.publicKeyHex,
             text: text,
             senderTimestamp: .now,
             isOutgoing: true,
             deliveryStatus: .sending
         )
-        modelContext.insert(message)
-        try? modelContext.save()
+        guard let message = stage(draft, scheduledID: scheduledID) else { return nil }
         resolveLinkPreview(for: message)
         onStatusSurfaceNeedsUpdate()
 
-        guard let destination = Data(hexString: contact.publicKeyHex) else {
-            message.deliveryStatus = .failed
-            try? modelContext.save()
-            return message
-        }
-        Task {
+        let id = message.id
+        outbound[id] = Task {
+            defer { outbound[id] = nil }
+            guard canFinish(message, session: session) else { return }
             do {
-                let info = try await session.sendMessageWithRetry(
+                if let media {
+                    guard peerMedia.sharing.messageID == id, media.valid(in: modelContext),
+                          await session.currentSelfInfo?.publicKey == media.identity,
+                          canFinish(message, session: session), !message.isDeletedLocally else {
+                        throw CancellationError()
+                    }
+                }
+                let observation = RouteObservation(routeConnection, session, contact)
+                let (info, directOnly) = try await session.sendWithRouteEvidence(
                     to: destination,
                     text: text,
                     timestamp: message.senderTimestamp,
-                    maxAttempts: 4,
+                    maxAttempts: media == nil ? 4 : 1,
                     floodAfter: 2,
-                    maxFloodAttempts: 2
+                    maxFloodAttempts: media == nil ? 2 : 0
                 )
+                guard canFinish(message, session: session) else { return }
+                // Persist delivery before route bookkeeping can suspend or detach.
                 message.deliveryStatus = info != nil ? .acknowledged : .failed
                 message.expectedAckHex = info?.expectedAck.hexString
+                try? modelContext.save()
                 info != nil ? HapticsPlayer.messageSent() : HapticsPlayer.failure()
+                await observation?.finish(success: info != nil, sent: directOnly ? .direct : .mixed)
+                return
             } catch {
+                guard canFinish(message, session: session) else { return }
                 message.deliveryStatus = .failed
                 HapticsPlayer.failure()
             }
@@ -530,14 +644,14 @@ final class MessagingCenter {
         return message
     }
 
-    func sendChannel(text: String, channelIndex: UInt8) -> PersistedMessage? {
+    func sendChannel(text: String, channelIndex: UInt8, scheduledID: UUID? = nil) -> PersistedMessage? {
         // Channel broadcasts get the sending node's own advertised name
         // prepended by firmware as literal "<name>: " text inside the same
         // length-limited body — see MeshMessageLimits' own doc comment —
         // so the real budget for the user's own text is smaller than the
         // flat per-message cap direct/room messages get.
         guard let session, MeshMessageLimits.isWithinChannelLimit(text, senderName: selfDisplayName) else { return nil }
-        let message = PersistedMessage(
+        let draft = PersistedMessage(
             deviceProfileID: deviceProfileID,
             kind: .channel,
             channelIndex: channelIndex,
@@ -546,20 +660,25 @@ final class MessagingCenter {
             isOutgoing: true,
             deliveryStatus: .sending
         )
-        modelContext.insert(message)
-        try? modelContext.save()
+        draft.channelFingerprint = ChannelDestination.current(in: modelContext, profile: deviceProfileID, index: channelIndex)
+        guard let message = stage(draft, scheduledID: scheduledID) else { return nil }
         resolveLinkPreview(for: message)
         onStatusSurfaceNeedsUpdate()
 
-        Task {
+        let id = message.id
+        outbound[id] = Task {
+            defer { outbound[id] = nil }
+            guard canFinish(message, session: session) else { return }
             do {
                 try await session.sendChannelMessage(channel: channelIndex, text: text, timestamp: message.senderTimestamp)
                 // The companion accepted the broadcast for transmission.
                 // Channel traffic has no protocol-level recipient or repeater
                 // acknowledgement, so this is deliberately not "delivered".
+                guard canFinish(message, session: session) else { return }
                 message.deliveryStatus = .sent
                 HapticsPlayer.messageSent()
             } catch {
+                guard canFinish(message, session: session) else { return }
                 message.deliveryStatus = .failed
                 HapticsPlayer.failure()
             }
@@ -568,49 +687,11 @@ final class MessagingCenter {
         return message
     }
 
-    /// Sends a post to a Room Server. The server distributes it back as a
-    /// typed Room post, so it remains separate from ordinary direct chats.
-    func sendRoom(text: String, toRoom room: PersistedContact) -> PersistedMessage? {
-        guard let session, let destination = Data(hexString: room.publicKeyHex),
-              MeshMessageLimits.isWithinLimit(text) else { return nil }
-        let message = PersistedMessage(
-            deviceProfileID: deviceProfileID,
-            kind: .room,
-            peerPublicKeyHex: room.publicKeyHex,
-            text: text,
-            senderTimestamp: .now,
-            isOutgoing: true,
-            deliveryStatus: .sending
-        )
-        modelContext.insert(message)
-        try? modelContext.save()
-        resolveLinkPreview(for: message)
-        onStatusSurfaceNeedsUpdate()
-
-        Task {
-            do {
-                let info = try await session.sendMessageWithRetry(
-                    to: destination,
-                    text: text,
-                    timestamp: message.senderTimestamp,
-                    maxAttempts: 4,
-                    floodAfter: 2,
-                    maxFloodAttempts: 2
-                )
-                message.deliveryStatus = info != nil ? .acknowledged : .failed
-                message.expectedAckHex = info?.expectedAck.hexString
-                info != nil ? HapticsPlayer.messageSent() : HapticsPlayer.failure()
-            } catch {
-                message.deliveryStatus = .failed
-                HapticsPlayer.failure()
-            }
-            try? self.modelContext.save()
-        }
-        return message
-    }
-
-    func sendImage(_ image: PlatformImage, toChannel channelIndex: UInt8) {
-        guard let session else { return }
+    @discardableResult
+    func sendImage(_ jpeg: Data, toChannel channelIndex: UInt8, expected: Data?) -> PersistedMessage? {
+        guard let session, let expected, ImageTransferService.validJPEG(jpeg),
+              ChannelDestination.current(in: modelContext, profile: deviceProfileID, index: channelIndex) == expected
+        else { return nil }
         let message = PersistedMessage(
             deviceProfileID: deviceProfileID,
             kind: .channel,
@@ -619,77 +700,148 @@ final class MessagingCenter {
             senderTimestamp: .now,
             isOutgoing: true,
             deliveryStatus: .sending,
-            imageData: ImageTransferService.transferJPEG(image)
+            imageData: jpeg
         )
+        message.channelFingerprint = expected
         modelContext.insert(message)
-        try? modelContext.save()
+        do { try modelContext.save() } catch {
+            modelContext.delete(message)
+            return nil
+        }
         onStatusSurfaceNeedsUpdate()
 
-        Task {
+        let id = message.id
+        outbound[id] = Task {
+            defer { outbound[id] = nil }
+            guard canFinish(message, session: session) else { return }
             do {
-                try await images.send(image, toChannel: channelIndex, session: session)
+                guard await ChannelDestination.verify(expected, in: modelContext, profile: deviceProfileID,
+                    index: channelIndex, read: { try await session.getChannel(index: $0) }) else {
+                    throw ImageTransferError.destinationChanged
+                }
+                try await ImageTransferService.transmit(jpeg) { type, payload in
+                    guard canFinish(message, session: session), !message.isDeletedLocally,
+                          ChannelDestination.current(in: modelContext, profile: deviceProfileID,
+                                                     index: channelIndex) == expected else {
+                        throw ImageTransferError.destinationChanged
+                    }
+                    try await session.sendChannelData(channelIndex: channelIndex, dataType: type, payload: payload)
+                }
+                guard canFinish(message, session: session) else { return }
                 message.deliveryStatus = .notApplicable
             } catch {
+                guard canFinish(message, session: session) else { return }
                 message.deliveryStatus = .failed
             }
             try? self.modelContext.save()
         }
+        return message
     }
 
-    /// Re-sends any outgoing message, regardless of current delivery status
-    /// (not just failed ones — the user may explicitly resend a sent message
-    /// that wasn't acknowledged or that they want to repeat).
-    func retry(_ message: PersistedMessage, contactsLookup: (String) -> PersistedContact?) {
-        guard message.isOutgoing else { return }
-        switch message.kind {
-        case .direct:
-            guard let peerHex = message.peerPublicKeyHex, let contact = contactsLookup(peerHex) else { return }
-            message.deliveryStatus = .sending
-            // Only delete the original once a fresh row genuinely replaces
-            // it — sendDirect/sendRoom/sendChannel return nil without
-            // inserting anything when there's no session or the text fails
-            // validation, and the original used to get deleted anyway,
-            // destroying the message with nothing to replace it.
-            guard sendDirect(text: message.text, toContact: contact) != nil else {
-                message.deliveryStatus = .failed
-                try? modelContext.save()
-                return
+    enum RetryOutcome: Equatable {
+        case queued, queuedHistoryWarning, offline, inProgress, unavailable, invalidContent, rejected, unverifiedChannel
+
+        var wasQueued: Bool { self == .queued || self == .queuedHistoryWarning }
+
+        var notice: String {
+            switch self {
+            case .unverifiedChannel: "Can’t verify the original channel. Check the channel before composing a new message."
+            case .queued: "Queued for resend"
+            case .queuedHistoryWarning: "Resend queued. Couldn’t save chat history."
+            case .offline: "Connect this radio before resending."
+            case .inProgress: "This message is still sending."
+            case .unavailable: "Message or destination unavailable."
+            case .invalidContent: "Can’t resend this message. Check its size or attachment."
+            case .rejected: "Couldn’t queue the resend. Original kept."
             }
-            modelContext.delete(message) // superseded by the fresh row `sendDirect` inserts
-        case .room:
-            guard let peerHex = message.peerPublicKeyHex, let room = contactsLookup(peerHex) else { return }
-            message.deliveryStatus = .sending
-            guard sendRoom(text: message.text, toRoom: room) != nil else {
-                message.deliveryStatus = .failed
-                try? modelContext.save()
-                return
-            }
-            modelContext.delete(message)
-        case .channel:
-            guard let index = message.channelIndex else { return }
-            if let imageData = message.imageData, let image = PlatformImage(data: imageData) {
-                // An image message always has empty `text` (see sendImage
-                // below) — routing it through sendChannel(text:) used to
-                // ship a blank message and then delete the original photo
-                // regardless of whether that blank send even succeeded.
-                // sendImage is fire-and-forget and inserts nothing at all
-                // when there's no session, so guard on that explicitly
-                // rather than deleting unconditionally.
-                guard session != nil else { return }
-                sendImage(image, toChannel: index)
-                modelContext.delete(message)
-                try? modelContext.save()
-                return
-            }
-            message.deliveryStatus = .sending
-            guard sendChannel(text: message.text, channelIndex: index) != nil else {
-                message.deliveryStatus = .failed
-                try? modelContext.save()
-                return
-            }
-            modelContext.delete(message)
         }
-        try? modelContext.save()
+    }
+
+    enum RetryTarget {
+        case direct(PersistedContact), room(PersistedContact), channel(UInt8), image(Data, UInt8)
+    }
+
+    func retry(_ message: PersistedMessage, contactsLookup: (String) -> PersistedContact?) async -> RetryOutcome {
+        guard let session, let connection = routeConnection, connection.state == .connected,
+              connection.currentSession === session, connection.profileID == deviceProfileID else { return .offline }
+        guard message.modelContext === modelContext, !message.isDeleted, !message.isDeletedLocally,
+              message.isOutgoing, message.deviceProfileID == deviceProfileID else { return .unavailable }
+        if message.kind == .channel {
+            guard message.deliveryStatus != .sending else { return .inProgress }
+            let id = message.id
+            guard checkingRetries.insert(id).inserted else { return .inProgress }
+            defer { checkingRetries.remove(id) }
+            let profile = deviceProfileID
+            guard let index = message.channelIndex, let expected = message.channelFingerprint,
+                  await ChannelDestination.verify(expected, in: modelContext, profile: profile,
+                      index: index, read: { try await session.getChannel(index: $0) }),
+                  message.modelContext === modelContext, !message.isDeleted, message.id == id,
+                  message.channelIndex == index, message.channelFingerprint == expected,
+                  message.kind == .channel else { return .unverifiedChannel }
+            guard self.session === session, connection.currentSession === session,
+                  connection.state == .connected, deviceProfileID == profile else { return .offline }
+        }
+        return Self.attemptRetry(message, in: modelContext, profile: deviceProfileID, senderName: selfDisplayName,
+                                 contactsLookup: contactsLookup) { target in
+            switch target {
+            case .direct(let contact): sendDirect(text: message.text, toContact: contact)
+            case .room(let room): sendRoom(text: message.text, toRoom: room)
+            case .channel(let index): sendChannel(text: message.text, channelIndex: index)
+            case .image(let image, let index): sendImage(image, toChannel: index, expected: message.channelFingerprint)
+            }
+        }
+    }
+
+    /// Validate the original before handing off. A queued resend is a new
+    /// attempt, never proof of delivery or a reason to rewrite a prior ACK.
+    static func attemptRetry(_ message: PersistedMessage, in context: ModelContext, profile: String,
+                             senderName: String, contactsLookup: (String) -> PersistedContact?,
+                             save: (ModelContext) throws -> Void = { try $0.save() },
+                             enqueue: (RetryTarget) -> PersistedMessage?) -> RetryOutcome {
+        guard message.modelContext === context, !message.isDeleted, !message.isDeletedLocally,
+              message.deviceProfileID == profile, message.isOutgoing,
+              let kind = MessageKind(rawValue: message.kindRawValue) else { return .unavailable }
+        guard message.deliveryStatus != .sending else { return .inProgress }
+        // Retrying the text alone would advertise media that may no longer exist.
+        if kind == .direct, PeerMediaAnnouncement.parse(message.text, channelSender: false) != nil {
+            return .invalidContent
+        }
+        let target: RetryTarget
+        if let data = message.imageData {
+            guard kind == .channel, let index = message.channelIndex,
+                  ImageTransferService.validJPEG(data) else { return .invalidContent }
+            target = .image(data, index)
+        } else {
+            guard !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  MeshMessageLimits.isWithinLimit(message.text) else { return .invalidContent }
+            switch kind {
+            case .direct, .room:
+                guard let hex = message.peerPublicKeyHex, Data(hexString: hex)?.count == 32,
+                      let contact = contactsLookup(hex), contact.modelContext === context, !contact.isDeleted,
+                      contact.deviceProfileID == profile, contact.publicKeyHex == hex else { return .unavailable }
+                target = kind == .direct ? .direct(contact) : .room(contact)
+            case .channel:
+                guard let index = message.channelIndex else { return .unavailable }
+                guard MeshMessageLimits.isWithinChannelLimit(message.text, senderName: senderName) else {
+                    return .invalidContent
+                }
+                target = .channel(index)
+            }
+        }
+        guard enqueue(target) != nil else { return .rejected }
+        do {
+            // The send paths attempt their own save. If it failed, secure the
+            // new row before removing a failed attempt from the transcript.
+            if context.hasChanges { try save(context) }
+            if message.deliveryStatus == .failed {
+                context.delete(message)
+                try save(context)
+            }
+            return .queued
+        } catch {
+            // The transport may already be active. Never invite a second send.
+            return .queuedHistoryWarning
+        }
     }
 
     /// Drains any messages already queued on the device as of connect time.
@@ -740,16 +892,13 @@ final class MessagingCenter {
         }
     }
 
-    private func persistIncoming() {
-        if isBatchingCatchUp {
-            catchUpSaveNeeded = true
-        } else {
-            try? modelContext.save()
-        }
+    func persistIncoming() {
+        catchUpSaveNeeded = true
+        if !isBatchingCatchUp { flushCatchUpBatch() }
     }
 
     private func incomingStatusChanged() {
-        if isBatchingCatchUp {
+        if isBatchingCatchUp || hasMessageSaveFailure {
             catchUpStatusUpdateNeeded = true
         } else {
             onStatusSurfaceNeedsUpdate()
@@ -758,8 +907,26 @@ final class MessagingCenter {
 
     private func flushCatchUpBatch() {
         if catchUpSaveNeeded {
-            catchUpSaveNeeded = false
-            try? modelContext.save()
+            do {
+                try saveIncomingChanges(modelContext)
+                catchUpSaveNeeded = false
+                hasMessageSaveFailure = false
+                saveRetryTask?.cancel()
+                saveRetryTask = nil
+            } catch {
+                if !hasMessageSaveFailure {
+                    messagingLogger.error("Saving incoming messages failed: \(error.localizedDescription)")
+                }
+                hasMessageSaveFailure = true
+                if saveRetryTask == nil {
+                    saveRetryTask = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                        self?.saveRetryTask = nil
+                        self?.flushCatchUpBatch()
+                    }
+                }
+                return
+            }
         }
         if catchUpStatusUpdateNeeded {
             catchUpStatusUpdateNeeded = false
@@ -772,13 +939,17 @@ final class MessagingCenter {
     private static let maxBacklogFetchFailures = 3
 
     private func drainQueuedMessages(session: MeshCoreSession) async {
-        isBatchingCatchUp = true
+        catchUpSession = session
+        onInitialSyncProgress(session, 0)
         var sinceFlush = 0
         var total = 0
         let started = Date()
         defer {
-            isBatchingCatchUp = false
-            flushCatchUpBatch()
+            onInitialSyncProgress(session, nil)
+            if catchUpSession === session {
+                catchUpSession = nil
+                flushCatchUpBatch()
+            }
             bleLog("MessagingCenter: backlog drain handled \(total) messages in \(String(format: "%.1f", Date().timeIntervalSince(started)))s")
         }
         // A single failed fetch (e.g. a timeout right after a reconnect)
@@ -788,10 +959,15 @@ final class MessagingCenter {
         // the session's auto-fetch once it is listening, which picks up
         // anything this pass gave up on. A dead link fails straight away.
         var failures = 0
-        while true {
+        while !Task.isCancelled, self.session === session {
+            if hasMessageSaveFailure {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                continue
+            }
             let result: MessageResult
             do {
                 result = try await session.getMessage()
+                guard self.session === session else { return }
                 failures = 0
             } catch {
                 failures += 1
@@ -820,6 +996,7 @@ final class MessagingCenter {
             // the time to clear a large reconnect backlog.
             sinceFlush += 1
             total += 1
+            onInitialSyncProgress(session, total)
             if sinceFlush >= Self.catchUpBatchSize {
                 sinceFlush = 0
                 flushCatchUpBatch()
@@ -1022,21 +1199,14 @@ final class MessagingCenter {
         return (hops.isEmpty ? nil : hops.joined(separator: ","), repeats.count - 1, best.rssi, best.senderPublicKeyPrefixHex)
     }
 
-    /// Deletes RX log rows that never found a matching message within the
-    /// retention window — housekeeping so a channel that's chatty with
-    /// traffic this app never resolves to a decoded message (an
-    /// unconfigured slot's undecodable group text, a malformed packet,
-    /// etc.) doesn't grow this table forever. Cheap to call opportunistically
-    /// rather than on a timer — invoked once per `attach()`.
+    /// Prune on attach and opportunistically during sustained RX traffic.
     private func pruneStaleRxLogEntries() {
-        let profileID = deviceProfileID
         let cutoff = Date.now.addingTimeInterval(-Self.rxLogRetentionWindow)
-        let descriptor = FetchDescriptor<PersistedRxLogEntry>(predicate: #Predicate {
-            $0.deviceProfileID == profileID && $0.receivedAt < cutoff
-        })
-        guard let stale = try? modelContext.fetch(descriptor), !stale.isEmpty else { return }
-        for entry in stale { modelContext.delete(entry) }
-        try? modelContext.save()
+        do {
+            try PersistedRxLogEntry.prune(in: modelContext, profileID: deviceProfileID, before: cutoff)
+        } catch {
+            messagingLogger.error("Could not prune expired RX correlation records")
+        }
     }
 
     /// Marks a message hidden-and-read when it matches a keyword filter.
@@ -1046,6 +1216,35 @@ final class MessagingCenter {
         message.isKeywordFiltered = true
         message.isRead = true
         return true
+    }
+
+    /// Compare the wire identity before filters, notifications or automations.
+    /// A missing sender clock cannot distinguish two legitimate identical posts.
+    static func isReplay(_ row: PersistedMessage, in context: ModelContext) -> Bool {
+        let date = row.senderTimestamp
+        guard date.timeIntervalSince1970 > 0 else { return false }
+        let profile = row.deviceProfileID
+        let kind = row.kindRawValue
+        let slot = row.channelIndex
+        let type = row.textTypeRawValue
+        let body = row.text
+        let request = FetchDescriptor<PersistedMessage>(predicate: #Predicate {
+            $0.deviceProfileID == profile && $0.channelIndex == slot &&
+            $0.senderTimestamp == date && !$0.isOutgoing && $0.kindRawValue == kind &&
+            $0.textTypeRawValue == type && $0.text == body
+        })
+        guard let candidates = try? context.fetch(request) else { return false }
+        return candidates.contains { previous in
+            if let peer = row.peerPublicKeyHex, let prior = previous.peerPublicKeyHex {
+                // The contact list may have resolved the six-byte prefix since receipt.
+                return peer == prior || (min(peer.count, prior.count) == 12 && peer.prefix(12) == prior.prefix(12))
+            }
+            guard row.kind == .channel, previous.channelFingerprint == row.channelFingerprint else { return false }
+            if let sender = row.senderPublicKeyPrefixHex, let prior = previous.senderPublicKeyPrefixHex {
+                return sender == prior
+            }
+            return body.contains(": ")
+        }
     }
 
     private func handleIncomingDirect(_ msg: ContactMessage) {
@@ -1084,6 +1283,7 @@ final class MessagingCenter {
             pathHopsHex: correlated.pathHex,
             heardRepeats: correlated.heardRepeats
         )
+        guard !Self.isReplay(message, in: modelContext) else { return }
         let keywordFiltered = applyKeywordFilter(to: message, isChannel: false)
         modelContext.insert(message)
         if let contact, let snr = msg.snr {
@@ -1126,6 +1326,19 @@ final class MessagingCenter {
                     emergency: mecpBypassesMute(mecpReport) ? mecpReport : nil
                 )
             }
+        }
+        if !keywordFiltered {
+            MessageAutomationRunner.handle(
+                senderName: contact?.advertisedName,
+                conversationName: contact?.advertisedName ?? String(localized: "Unknown node"),
+                text: msg.text,
+                isBacklog: suppressingForReconnect,
+                alreadyNotified: !suppressingForReconnect && shouldNotifyForDirect && notificationsGloballyEnabled,
+                info: MessageNotificationInfo(
+                    deviceProfileID: deviceProfileID, threadID: message.threadID,
+                    peerPublicKeyHex: peerHex, channelIndex: nil
+                )
+            )
         }
     }
 
@@ -1228,6 +1441,19 @@ final class MessagingCenter {
                 )
             }
         }
+        if !keywordFiltered {
+            MessageAutomationRunner.handle(
+                senderName: findContact(byPrefixHex: authorKeyHex)?.advertisedName,
+                conversationName: room.advertisedName,
+                text: msg.text,
+                isBacklog: suppressingForReconnect,
+                alreadyNotified: !suppressingForReconnect && shouldNotifyForRoom && notificationsGloballyEnabled,
+                info: MessageNotificationInfo(
+                    deviceProfileID: deviceProfileID, threadID: message.threadID,
+                    peerPublicKeyHex: room.publicKeyHex, channelIndex: nil
+                )
+            )
+        }
     }
 
     private func handleIncomingChannel(_ msg: ChannelMessage) {
@@ -1269,6 +1495,8 @@ final class MessagingCenter {
             heardRepeats: correlated.heardRepeats,
             isMention: mentioned
         )
+        message.channelFingerprint = ChannelDestination.current(in: modelContext, profile: deviceProfileID, index: msg.channelIndex)
+        guard !Self.isReplay(message, in: modelContext) else { return }
         let keywordFiltered = applyKeywordFilter(to: message, isChannel: true)
         modelContext.insert(message)
         persistIncoming()
@@ -1321,6 +1549,27 @@ final class MessagingCenter {
                 sound: notificationSoundEnabled,
                 isMention: mentioned,
                 emergency: mecpBypassesMute(mecpReport) ? mecpReport : nil
+            )
+        }
+        if !keywordFiltered {
+            // Channel text arrives as "Name: message"; the claimed name is
+            // presentation text, not a verified identity. Rules see the
+            // sender and the body apart, so Containing "Summit" doesn't
+            // match everything Summit posts, and a shortcut gets the body.
+            let claimed = ClaimedChannelSender.parse(from: msg.text)
+            let body = claimed != nil
+                ? (ChannelTextPrefix.split(msg.text).map { String($0.body).trimmingCharacters(in: .whitespaces) } ?? msg.text)
+                : msg.text
+            MessageAutomationRunner.handle(
+                senderName: claimed?.displayName,
+                conversationName: channel?.name ?? String(localized: "Channel \(msg.channelIndex)"),
+                text: body,
+                isBacklog: suppressingForReconnect,
+                alreadyNotified: !suppressingForReconnect && shouldNotify && notificationsGloballyEnabled,
+                info: MessageNotificationInfo(
+                    deviceProfileID: deviceProfileID, threadID: message.threadID,
+                    peerPublicKeyHex: nil, channelIndex: msg.channelIndex
+                )
             )
         }
     }
@@ -1605,6 +1854,7 @@ final class MessagingCenter {
     }
 
     private func handleIncomingImage(_ data: Data, channelIndex: UInt8, snr: Double) {
+        guard ImageTransferService.validJPEG(data) else { return }
         let message = PersistedMessage(
             deviceProfileID: deviceProfileID,
             kind: .channel,

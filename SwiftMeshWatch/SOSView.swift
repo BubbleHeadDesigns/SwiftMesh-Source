@@ -34,12 +34,12 @@ struct SOSView: View {
     }
 
     private var destination: WatchChatSummary? {
-        destinations.first { $0.threadKey == destinationKey } ?? destinations.first
+        destinations.first { $0.threadKey == destinationKey }
     }
 
     private var report: MECPReport {
         var freetext = ""
-        if includeLocation, let fix = location.coordinate {
+        if includeLocation, let fix = location.reportCoordinate {
             freetext = String(format: "%.5f,%.5f", fix.latitude, fix.longitude)
         }
         return MECPReport(severity: severity, codes: [code], freetext: freetext)
@@ -64,12 +64,17 @@ struct SOSView: View {
                         get: { destination?.threadKey ?? "" },
                         set: { destinationKey = $0 }
                     )) {
+                        Text("Choose a conversation").tag("")
                         ForEach(destinations) { Text($0.title).tag($0.threadKey) }
                     }
                 }
                 Toggle("Include My Location", isOn: $includeLocation)
-                if includeLocation, location.coordinate == nil {
-                    Text(location.isDenied ? "Location is off for SwiftMesh." : "Waiting for a location fix…")
+                if includeLocation, location.reportCoordinate == nil {
+                    Text(location.isDenied ? "Location is off for SwiftMesh." : "No recent accurate fix. Report will omit location.")
+                        .font(.caption2).foregroundStyle(.secondary)
+                }
+                if !client.isPhoneReachable {
+                    Text("iPhone unreachable. SOS reports cannot be queued.")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
                 Section {
@@ -80,6 +85,7 @@ struct SOSView: View {
                     }
                 }
             }
+            .disabled(isSending)
             .navigationTitle("SOS")
         }
         .onAppear { location.start() }
@@ -97,12 +103,12 @@ struct SOSView: View {
             .accessibilityAddTraits(.isButton)
             .accessibilityHint("Sends the report to \(destination?.title ?? "the selected conversation").")
             .accessibilityAction { send() }
-            .disabled(isSending || destination == nil)
+            .disabled(isSending || destination == nil || !client.isPhoneReachable)
             .listRowBackground(Color.clear)
     }
 
     private func send() {
-        guard let destination, !isSending else { return }
+        guard client.isPhoneReachable, let destination, !isSending else { return }
         let text = report.encoded
         guard text.utf8.count <= Self.maxBytes else {
             result = String(localized: "Report too long to send.")
@@ -112,18 +118,18 @@ struct SOSView: View {
         isSending = true
         result = nil
         Task {
-            switch await client.send(text: text, threadKey: destination.threadKey) {
-            case .sent:
+            switch await client.sendReport(text: text, threadKey: destination.threadKey) {
+            case .accepted:
                 WKInterfaceDevice.current().play(.success)
-                result = String(localized: "Sent to \(destination.title).")
+                result = String(localized: "iPhone accepted report for \(destination.title).")
                 resultIsError = false
-            case .queued:
+            case .unconfirmed:
                 WKInterfaceDevice.current().play(.notification)
-                result = String(localized: "iPhone not reachable. The report will send when it's back.")
+                result = String(localized: "No confirmation. Check the chat before retrying.")
                 resultIsError = true
             case .failed:
                 WKInterfaceDevice.current().play(.failure)
-                result = String(localized: "Not sent. Check that your iPhone is connected to the node.")
+                result = String(localized: "Not sent. Check the iPhone and radio connection.")
                 resultIsError = true
             }
             isSending = false

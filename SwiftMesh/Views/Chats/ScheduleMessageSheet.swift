@@ -11,7 +11,8 @@ import SwiftUI
 
 struct ScheduleMessageSheet: View {
     let text: String
-    let onSchedule: (Date) -> Void
+    let onSchedule: (Date) throws -> Void
+    @State private var failure: LocalizedStringKey?
 
     @Environment(\.dismiss) private var dismiss
     @State private var customDate = Date.now.addingTimeInterval(3600)
@@ -42,11 +43,18 @@ struct ScheduleMessageSheet: View {
                 } header: {
                     Text("Send At")
                 } footer: {
-                    Text("Sent only while SwiftMesh is running and the node is connected — this isn't a server-side delivery, just a local timer.")
+                    Text("SwiftMesh can start sending up to one hour after the scheduled time while running and connected to this radio. After that, the message expires and stays in Scheduled for review.")
                         .font(.caption2)
                 }
             }
             .formStyle(.grouped)
+            .alert("Message not scheduled", isPresented: Binding(
+                get: { failure != nil }, set: { if !$0 { failure = nil } }
+            )) {
+                Button("OK") { failure = nil }
+            } message: {
+                if let failure { Text(failure) }
+            }
             .navigationTitle("Schedule Send")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -63,7 +71,15 @@ struct ScheduleMessageSheet: View {
     }
 
     private func schedule(_ date: Date) {
-        onSchedule(date)
-        dismiss()
+        do {
+            try onSchedule(date)
+            dismiss()
+        } catch ScheduledMessageQueue.QueueError.unknownChannel {
+            failure = "Refresh this channel before scheduling. Your draft is still available."
+        } catch ScheduledMessageQueue.QueueError.timePassed {
+            failure = "That time has passed. Choose a future time."
+        } catch {
+            failure = "Couldn’t save the schedule. Your draft is still available. Try again or cancel to return to the chat."
+        }
     }
 }

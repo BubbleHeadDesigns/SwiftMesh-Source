@@ -63,3 +63,27 @@ struct SpectrumChartMetricsTests {
         #expect(cells.contains { $0.rowStart == base.addingTimeInterval(60) && $0.levelLow == -80 })
     }
 }
+
+extension SpectrumMetricsTests {
+    @Test func exactMinuteBoundaries() {
+        let times = [-900.0, -899.9, -120, -60, -59.99, 0, 0.001].map { now.addingTimeInterval($0) }
+        let buckets = SpectrumMetrics.perMinute(receiveTimes: times, now: now, minutes: 15)
+        #expect(buckets.first?.count == 1)
+        #expect(buckets.suffix(3).map(\.count) == [1, 1, 2])
+        #expect(buckets.last?.count == SpectrumMetrics.packetsPerMinute(receiveTimes: times, now: now))
+        #expect(buckets.reduce(0) { $0 + $1.count } == 5)
+    }
+
+    @Test func invalidHistory() {
+        let times = [Date(timeIntervalSince1970: -.infinity), Date(timeIntervalSince1970: .nan)]
+        #expect(SpectrumMetrics.perMinute(receiveTimes: times, now: now, minutes: -1).isEmpty)
+        #expect(SpectrumMetrics.perMinute(receiveTimes: times, now: now, minutes: 1).first?.count == 0)
+    }
+
+    @Test func sampleFreshness() {
+        #expect(!SpectrumMetrics.isCurrent(sample: nil, now: now))
+        #expect(SpectrumMetrics.isCurrent(sample: now.addingTimeInterval(-30), now: now))
+        #expect(!SpectrumMetrics.isCurrent(sample: now.addingTimeInterval(-30.1), now: now))
+        #expect(!SpectrumMetrics.isCurrent(sample: now.addingTimeInterval(1), now: now))
+    }
+}

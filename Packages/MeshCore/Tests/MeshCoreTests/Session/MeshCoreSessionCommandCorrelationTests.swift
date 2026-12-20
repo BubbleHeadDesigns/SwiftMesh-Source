@@ -4,6 +4,137 @@ import Testing
 
 @Suite("MeshCoreSession command correlation")
 struct MeshCoreSessionCommandCorrelationTests {
+  @Test(arguments: [UInt8(0), 1])
+  func statusRouteEvidence(flag: UInt8) async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(
+      defaultTimeout: 5, binaryRequestOverallTimeout: 3, binaryRequestRetransmitInterval: 0.05))
+    try await startSession(session, transport: transport)
+    let key = Data(repeating: 7, count: 32)
+    let evidence = BinaryRouteEvidence()
+    let task = Task { try await session.requestStatus(from: key, type: .room, evidence: evidence, retry: false) }
+    try await waitUntil("probe sent") { await transport.sentData.count == 2 }
+    await transport.simulateReceive(makeMessageSentPacket(type: flag, expectedAck: Data([1,2,3,4]), timeoutMs: 1))
+    try await Task.sleep(for: .milliseconds(160))
+    await transport.simulateReceive(makeStatusResponsePacket(publicKeyPrefix: key.prefix(6),
+      battery: 1000, roomServerPostedCount: 1, roomServerPostPushCount: 0))
+    _ = try await task.value
+    #expect(await transport.sentData.count == 2)
+    #expect(await evidence.kind == (flag == 0 ? .direct : .flood))
+    await session.stop()
+  }
+
+  @Test(arguments: [UInt8(0), 1])
+  func routeEvidenceRequiresDirectDelivery(route: UInt8) async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(defaultTimeout: 5))
+    try await startSession(session, transport: transport)
+    let delivery = Task {
+      try await session.sendWithRouteEvidence(to: Data(repeating: 3, count: 32), text: "test", maxAttempts: 1)
+    }
+    try await waitUntil("direct send") { await transport.sentData.count == 2 }
+    let ack = Data([1, 2, 3, 4])
+    await transport.simulateReceive(makeMessageSentPacket(type: route, expectedAck: ack))
+    await transport.simulateReceive(Data([ResponseCode.ack.rawValue]) + ack)
+    let result = try await delivery.value
+    #expect(result.receipt?.expectedAck == ack)
+    #expect(result.directOnly == (route == 0))
+    await session.stop()
+  }
+
+  @Test
+  func earlyAckIsScopedToItsSend() async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(defaultTimeout: 1))
+    try await startSession(session, transport: transport)
+    let key = Data(repeating: 3, count: 32)
+    let ack = Data([1, 2, 3, 4])
+    for i in 0..<2 {
+      let delivery = Task {
+        try await session.sendMessageWithRetry(to: key, text: "test", maxAttempts: 1, timeout: 0.1)
+      }
+      try await waitUntil("message sent") { await transport.sentData.count == i + 2 }
+      if i == 0 { await transport.simulateReceive(Data([ResponseCode.ack.rawValue]) + ack) }
+      await transport.simulateReceive(makeMessageSentPacket(expectedAck: ack))
+      let result = try await delivery.value
+      #expect((result != nil) == (i == 0))
+      #expect(await session.deliveries.isEmpty)
+    }
+    await session.stop()
+  }
+
+  @Test
+  func ackDuringResetAvoidsResend() async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(defaultTimeout: 1))
+    try await startSession(session, transport: transport)
+    let delivery = Task {
+      try await session.sendWithRouteEvidence(to: Data(repeating: 3, count: 32), text: "test",
+        maxAttempts: 2, floodAfter: 1, timeout: 0.1)
+    }
+    try await waitUntil("first send") { await transport.sentData.count == 2 }
+    let first = Data([1, 2, 3, 4])
+    await transport.simulateReceive(makeMessageSentPacket(expectedAck: first))
+    await transport.simulateReceive(Data([ResponseCode.ack.rawValue, 4, 3, 2, 1]))
+    try await waitUntil("reset") { await transport.sentData.count == 3 }
+    await transport.simulateReceive(Data([ResponseCode.ack.rawValue]) + first)
+    await transport.simulateOK()
+    let result = try await delivery.value
+    #expect(result.receipt?.expectedAck == first)
+    #expect(!result.directOnly)
+    #expect(await transport.sentData.count == 3)
+    await session.stop()
+  }
+
+  @Test(arguments: [true, false])
+  func interruptedDeliveryDoesNotRetry(cancel: Bool) async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(defaultTimeout: 1))
+    try await startSession(session, transport: transport)
+    let delivery = Task {
+      try await session.sendMessageWithRetry(to: Data(repeating: 3, count: 32), text: "test",
+        maxAttempts: 2, floodAfter: 1, timeout: 5)
+    }
+    try await waitUntil("first send") { await transport.sentData.count == 2 }
+    await transport.simulateReceive(makeMessageSentPacket(expectedAck: Data([1, 2, 3, 4])))
+    try await waitUntil("ACK wait installed") { await session.deliveries.values.first?.waiter != nil }
+    if cancel { delivery.cancel() } else { await session.stop() }
+    do {
+      _ = try await delivery.value
+      Issue.record("An interrupted delivery should throw")
+    } catch is CancellationError {
+      #expect(cancel)
+    } catch MeshTransportError.notConnected {
+      #expect(!cancel)
+    }
+    #expect(await transport.sentData.count == 2)
+    #expect(await session.deliveries.isEmpty)
+    if cancel { await session.stop() }
+  }
+
+  @Test
+  func lateAckAfterResetIsAmbiguous() async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(defaultTimeout: 5))
+    try await startSession(session, transport: transport)
+    let delivery = Task {
+      try await session.sendWithRouteEvidence(to: Data(repeating: 3, count: 32), text: "test",
+                                             maxAttempts: 2, floodAfter: 1, timeout: 0.25)
+    }
+    try await waitUntil("first send") { await transport.sentData.count == 2 }
+    let first = Data([1, 2, 3, 4])
+    await transport.simulateReceive(makeMessageSentPacket(expectedAck: first))
+    try await waitUntil("reset") { await transport.sentData.count == 3 }
+    await transport.simulateOK()
+    try await waitUntil("second send") { await transport.sentData.count == 4 }
+    await transport.simulateReceive(makeMessageSentPacket(expectedAck: Data([4, 3, 2, 1])))
+    await transport.simulateReceive(Data([ResponseCode.ack.rawValue]) + first)
+    let result = try await delivery.value
+    #expect(result.receipt?.expectedAck == first)
+    #expect(!result.directOnly)
+    await session.stop()
+  }
+
   @Test
   func `simple commands serialize concurrent OK/ERROR waits`() async throws {
     let transport = MockTransport()
@@ -733,8 +864,9 @@ struct MeshCoreSessionCommandCorrelationTests {
     let firstTag = Data([0x11, 0x22, 0x33, 0x44])
     let secondTag = Data([0x55, 0x66, 0x77, 0x88])
 
+    let evidence = BinaryRouteEvidence()
     let telemetryTask = Task {
-      try await session.requestTelemetry(from: target)
+      try await session.requestTelemetry(from: target, evidence: evidence)
     }
 
     try await waitUntil("first telemetry request should be sent") {
@@ -745,7 +877,7 @@ struct MeshCoreSessionCommandCorrelationTests {
     try await waitUntil("telemetry request should retransmit") {
       await transport.sentData.count >= 3
     }
-    await transport.simulateReceive(makeMessageSentPacket(expectedAck: secondTag, timeoutMs: 500))
+    await transport.simulateReceive(makeMessageSentPacket(type: 1, expectedAck: secondTag, timeoutMs: 500))
 
     // Stale first-tag reply after retransmit must not complete the wait.
     await transport.simulateReceive(makeBinaryTelemetryResponsePacket(tag: firstTag))
@@ -756,6 +888,7 @@ struct MeshCoreSessionCommandCorrelationTests {
 
     let telemetry = try await telemetryTask.value
     #expect(telemetry.dataPoints.isEmpty)
+    #expect(await evidence.kind == .mixed)
     await session.stop()
   }
 
@@ -1022,12 +1155,13 @@ struct MeshCoreSessionCommandCorrelationTests {
     let statusTask = Task {
       try await session.requestStatus(from: firstTarget)
     }
-    let telemetryTask = Task {
-      try await session.requestTelemetry(from: secondTarget)
-    }
-
+    // Task creation order does not establish which request owns the serializer.
     try await waitUntil("first binary request should be sent") {
       await transport.sentData.count == 2
+    }
+
+    let telemetryTask = Task {
+      try await session.requestTelemetry(from: secondTarget)
     }
 
     try? await Task.sleep(for: .milliseconds(50))
@@ -1380,4 +1514,49 @@ private func makeContactPacket(publicKey: Data, name: String) -> Data {
   packet.append(contentsOf: withUnsafeBytes(of: Int32(0).littleEndian) { Array($0) })
   packet.append(contentsOf: withUnsafeBytes(of: UInt32(0).littleEndian) { Array($0) })
   return packet
+}
+
+extension MeshCoreSessionCommandCorrelationTests {
+  @Test("A rejected telemetry unsubscribe still stops local forwarding and renewal")
+  func failedUnsubscribeStopsRenewal() async throws {
+    let transport = MockTransport()
+    let session = MeshCoreSession(transport: transport, configuration: SessionConfiguration(
+      defaultTimeout: 3, binaryRequestOverallTimeout: 2, binaryRequestRetransmitInterval: nil))
+    try await startSession(session, transport: transport)
+    let key = Data(repeating: 7, count: 32)
+    let tag = Data([1, 2, 3, 4])
+    let subscribe = Task {
+      try await session.subscribeTelemetry(from: key, minDeltas: Data([1, 103, 0, 0]))
+    }
+    try await waitUntil("subscribe sent") { await transport.sentData.count == 2 }
+    await transport.simulateReceive(makeMessageSentPacket(expectedAck: tag))
+    await transport.simulateReceive(makeBinaryTelemetryResponsePacket(tag: tag, lppPayload: Data([120, 0, 0, 0])))
+    let lease = try await subscribe.value
+    #expect(await session.telemetryExpiry(for: key) == lease.expiresAt)
+    var other = key
+    other[31] = 8
+    #expect(await session.telemetryExpiry(for: other) == nil)
+    #expect(await session.telemetryRenewalTasks.count == 1)
+    let unsubscribe = Task { try await session.unsubscribeTelemetry(from: key) }
+    try await waitUntil("unsubscribe sent") { await transport.sentData.count == 3 }
+    await transport.simulateError(code: 12)
+    await #expect(throws: MeshCoreError.self) { try await unsubscribe.value }
+    #expect(await session.telemetryRenewalTasks.isEmpty)
+    #expect(await session.telemetryPushTasks.isEmpty)
+    #expect(await session.telemetrySubscriptionKeys.isEmpty)
+    #expect(await session.telemetryExpiry(for: key) == nil)
+    await session.stop()
+  }
+}
+
+extension MeshCoreSessionCommandCorrelationTests {
+  @Test("Telemetry renewal precedes even a short sensor lease")
+  func sensorDeadlines() {
+    let now = Date()
+    for (seconds, delay) in [(1800.0, 1740.0), (120, 60), (30, 15), (1, 0.5), (-1, 0)] {
+      let lease = TelemetrySubscription(publicKeyPrefix: Data(), pushTag: Data(),
+                                        expiresAt: now.addingTimeInterval(seconds))
+      #expect(lease.renewalDelay(at: now) == delay)
+    }
+  }
 }

@@ -15,6 +15,7 @@ import SwiftData
 
 @MainActor
 final class ContactSyncService {
+    var onInitialSyncProgress: (MeshCoreSession, Int?, Int?) -> Void = { _, _, _ in }
     private var task: Task<Void, Never>?
     private var coalescedUpdateTask: Task<Void, Never>?
 
@@ -29,8 +30,12 @@ final class ContactSyncService {
         coalescedUpdateTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(400))
             guard !Task.isCancelled, let self else { return }
-            try? self.modelContext.save()
-            self.onMirrorUpdated()
+            do {
+                try self.modelContext.save()
+                self.onMirrorUpdated()
+            } catch {
+                bleLog("ContactSyncService: coalesced contact save failed")
+            }
         }
     }
     private let modelContext: ModelContext
@@ -49,6 +54,14 @@ final class ContactSyncService {
         task?.cancel()
         task = Task { [weak self] in
             guard let self else { return }
+            // Buffer changes across the snapshot and mirror, then apply them in wire order.
+            let filter = EventFilter.eventType { event in
+                switch event {
+                case .contact, .contactDeleted: true
+                default: false
+                }
+            }
+            let stream = await session.reliableEvents(filter: filter)
             // Seed the session's own contact cache from the local mirror
             // BEFORE anything else happens on this session. The package
             // classifies an inbound packet as a Room Server post vs. a
@@ -83,18 +96,35 @@ final class ContactSyncService {
             guard !Task.isCancelled else { return }
             // A full fetch populates the local mirror immediately; live
             // updates arrive afterward via .contact/.newContact/.contactDeleted.
-            await self.fetchAndMirror(session: session, deviceProfileID: deviceProfileID)
-
-            let filter = EventFilter.eventType { event in
-                switch event {
-                case .contact, .newContact, .contactDeleted: true
-                default: false
-                }
+            var mirrored: [Data: MeshContact] = [:]
+            self.onInitialSyncProgress(session, 0, nil)
+            await self.fetchAndMirror(session: session, deviceProfileID: deviceProfileID, didMirror: { contacts in
+                for contact in contacts { mirrored[contact.publicKey] = contact }
+            }) { loaded, total in
+                self.onInitialSyncProgress(session, loaded, total)
             }
-            let stream = await session.events(filter: filter)
+            self.onInitialSyncProgress(session, nil, nil)
+            guard !Task.isCancelled else { return }
+
             for await event in stream {
+                guard !Task.isCancelled else { return }
+                guard Self.needsReplay(event, mirrored: &mirrored) else { continue }
                 self.handle(event, deviceProfileID: deviceProfileID)
             }
+        }
+    }
+
+    /// Consume each snapshot echo once. A delete or edit invalidates the
+    /// comparison so a subsequent re-add is applied in wire order.
+    static func needsReplay(_ event: MeshEvent, mirrored: inout [Data: MeshContact]) -> Bool {
+        switch event {
+        case let .contact(contact):
+            return mirrored.removeValue(forKey: contact.publicKey) != contact
+        case let .contactDeleted(key):
+            mirrored.removeValue(forKey: key)
+            return true
+        default:
+            return true
         }
     }
 
@@ -164,10 +194,10 @@ final class ContactSyncService {
     }
 
     @discardableResult
-    private func fetchAndMirror(session: MeshCoreSession, deviceProfileID: String, forceFull: Bool = false) async -> Bool {
+    private func fetchAndMirror(session: MeshCoreSession, deviceProfileID: String, forceFull: Bool = false, didMirror: (([MeshContact]) -> Void)? = nil, progress: ((Int, Int) -> Void)? = nil) async -> Bool {
         do {
             let descriptor = FetchDescriptor<PersistedContact>(predicate: #Predicate { $0.deviceProfileID == deviceProfileID })
-            var existingContacts = (try? modelContext.fetch(descriptor)) ?? []
+            var existingContacts = try modelContext.fetch(descriptor)
             // A first-time device has no local mirror and therefore asks for
             // its complete contact table. Subsequent reconnects request only
             // contacts the companion changed since the newest local record.
@@ -185,6 +215,10 @@ final class ContactSyncService {
             let result = try await session.getContactsReportingTotal(
                 since: isFullSync ? nil : latestLocalModification?.addingTimeInterval(-1)
             )
+            try Task.checkCancellation()
+            // The live event stream mirrors these same frames during the await.
+            // Include pending inserts before pruning and indexing the batch.
+            existingContacts = try modelContext.fetch(descriptor)
             let contacts = result.contacts
             // The contacts-start frame reports the radio's whole table size
             // (not just this fetch's), so this line shows on every sync how
@@ -207,11 +241,11 @@ final class ContactSyncService {
             }
             guard !contacts.isEmpty else {
                 if isFullSync {
-                    try? modelContext.save()
+                    try modelContext.save()
                     onMirrorUpdated()
                 } else if Self.needsFullFetch(reportedTotal: result.reportedTotal, localCount: existingContacts.count + unmirroredCount(deviceProfileID)) {
                     bleLog("ContactSyncService: app has fewer contacts than the radio reports; running a full fetch")
-                    return await fetchAndMirror(session: session, deviceProfileID: deviceProfileID, forceFull: true)
+                    return await fetchAndMirror(session: session, deviceProfileID: deviceProfileID, forceFull: true, didMirror: didMirror, progress: progress)
                 }
                 return true
             }
@@ -225,30 +259,32 @@ final class ContactSyncService {
             // crashing the whole app on every contact sync from then on.
             var contactsByPublicKey: [String: PersistedContact] = [:]
             for contact in existingContacts {
-                if let duplicate = contactsByPublicKey[contact.publicKeyHex] {
+                if let duplicate = contactsByPublicKey[contact.publicKeyHex.lowercased()] {
                     let (keep, discard) = contact.lastModified >= duplicate.lastModified ? (contact, duplicate) : (duplicate, contact)
-                    contactsByPublicKey[contact.publicKeyHex] = keep
+                    contactsByPublicKey[contact.publicKeyHex.lowercased()] = keep
                     modelContext.delete(discard)
                 } else {
-                    contactsByPublicKey[contact.publicKeyHex] = contact
+                    contactsByPublicKey[contact.publicKeyHex.lowercased()] = contact
                 }
             }
             for (index, contact) in contacts.enumerated() {
-                upsert(contact, deviceProfileID: deviceProfileID, existingContacts: &contactsByPublicKey)
+                try upsert(contact, deviceProfileID: deviceProfileID, existingContacts: &contactsByPublicKey)
                 // A companion can return several hundred contacts at once.
                 // Keep the single-fetch batch optimization, but hand the
                 // main actor back to SwiftUI regularly so opening a channel
                 // or bringing up the keyboard never waits for the entire
                 // synchronization pass to finish.
                 if index > 0, index.isMultiple(of: 25) {
+                    progress?(index + 1, contacts.count)
                     await Task.yield()
                 }
             }
-            try? modelContext.save()
+            try modelContext.save()
+            didMirror?(contacts)
             onMirrorUpdated()
             if !isFullSync, Self.needsFullFetch(reportedTotal: result.reportedTotal, localCount: localContactCount(deviceProfileID) + unmirroredCount(deviceProfileID)) {
                 bleLog("ContactSyncService: app has fewer contacts than the radio reports; running a full fetch")
-                return await fetchAndMirror(session: session, deviceProfileID: deviceProfileID, forceFull: true)
+                return await fetchAndMirror(session: session, deviceProfileID: deviceProfileID, forceFull: true, didMirror: didMirror, progress: progress)
             }
             return true
         } catch {
@@ -313,8 +349,12 @@ final class ContactSyncService {
     /// Mirrors one contact known to be in the node's contact list.
     func mirror(_ contact: MeshContact, deviceProfileID: String) {
         upsert(contact, deviceProfileID: deviceProfileID)
-        try? modelContext.save()
-        onMirrorUpdated()
+        do {
+            try modelContext.save()
+            onMirrorUpdated()
+        } catch {
+            bleLog("ContactSyncService: contact mirror save failed")
+        }
     }
 
     private func handle(_ event: MeshEvent, deviceProfileID: String) {
@@ -376,16 +416,19 @@ final class ContactSyncService {
         }
     }
 
-    /// Initial syncs routinely contain hundreds of contacts. Looking up each
-    /// row independently made one BLE response trigger hundreds of SwiftData
-    /// fetches on the main actor, delaying every visible interaction. The
-    /// batch path does one scoped fetch, then updates that in-memory index.
-    private func upsert(
+    /// After a batch yield, a live event may have inserted a previously
+    /// unknown contact. Check only index misses, including unsaved rows.
+    func upsert(
         _ contact: MeshContact,
         deviceProfileID: String,
         existingContacts: inout [String: PersistedContact]
-    ) {
-        let keyHex = contact.publicKey.hexString
+    ) throws {
+        let keyHex = contact.publicKey.hexString.lowercased()
+        if existingContacts[keyHex] == nil {
+            let recordID = "\(deviceProfileID):\(keyHex)"
+            let descriptor = FetchDescriptor<PersistedContact>(predicate: #Predicate { $0.id == recordID })
+            existingContacts[keyHex] = try modelContext.fetch(descriptor).first
+        }
         if Self.isUnmirrored(contact) {
             if let existing = existingContacts.removeValue(forKey: keyHex) {
                 modelContext.delete(existing)

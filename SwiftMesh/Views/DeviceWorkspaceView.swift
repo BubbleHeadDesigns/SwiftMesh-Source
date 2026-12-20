@@ -21,7 +21,10 @@ import UIKit
 struct DeviceWorkspaceView: View {
     let connection: DeviceConnection
     @Environment(DeviceHub.self) private var hub
-    @State private var selectedTab: WorkspaceTab = .chats
+    /// Owned by RootView and shared with its wide (sidebar) layout, so
+    /// folding or unfolding the iPhone Duo keeps the screen you were on.
+    /// Each layout used to keep its own, and unfolding reset to Chats.
+    @Binding var selectedTab: WorkspaceTab
     @Query private var openCriticalIncidents: [MECPIncident]
 
     private var services: DeviceServices? { hub.services(for: connection) }
@@ -30,8 +33,9 @@ struct DeviceWorkspaceView: View {
     /// An iPhone tab bar shows four tabs plus "More".
     @AppStorage(WorkspaceTab.orderKey) private var tabOrderRaw = ""
 
-    init(connection: DeviceConnection) {
+    init(connection: DeviceConnection, selectedTab: Binding<WorkspaceTab>) {
         self.connection = connection
+        _selectedTab = selectedTab
         let profileID = connection.profileID
         _openCriticalIncidents = Query(filter: #Predicate<MECPIncident> {
             $0.deviceProfileID == profileID && $0.isResolved == false && $0.severityRawValue <= 1

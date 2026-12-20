@@ -41,3 +41,17 @@ struct RadioRegionPreset: Identifiable, Hashable {
 
     static let all: [RadioRegionPreset] = [.usaCanada, .europeUK]
 }
+
+extension RadioRegionPreset {
+    /// Match the current draft, including after edits and radio readback.
+    /// TX power is independent of the region and never participates.
+    static func matching(frequency: String, bandwidth: String, sf: String, rate: String) -> Self? {
+        let values = [frequency, bandwidth, sf, rate].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let mhz = Double(values[0]), let khz = Double(values[1]),
+              let factor = Int(values[2]), let coding = Int(values[3]) else { return nil }
+        return all.first {
+            $0.frequencyMHz == mhz && $0.bandwidthKHz == khz &&
+                $0.spreadingFactor == factor && $0.codingRate == coding
+        }
+    }
+}

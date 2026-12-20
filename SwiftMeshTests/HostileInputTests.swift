@@ -96,11 +96,83 @@ struct RosterHostileInputTests {
 @Suite("Backup summary with untrusted files")
 @MainActor
 struct BackupHostileInputTests {
+    @Test("Restoring replaces pending sends, including when a legacy backup has no schedule")
+    func restoresScheduledMessages() throws {
+        let schema = Schema([DeviceProfile.self, PersistedContact.self, PersistedMessage.self, MessageReaction.self,
+                             PersistedChannel.self, ChannelSenderFilter.self, ChannelSenderWatch.self, MutedPeer.self,
+                             ConversationFlag.self, ScheduledMessage.self, MECPIncident.self, PersistedRxLogEntry.self,
+                             MapWaypoint.self, LocationTrackPoint.self, HeatmapSample.self, ContactGroup.self])
+        let container = try ModelContainer(for: schema, configurations: [ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)])
+        let context = container.mainContext
+        let date = Date(timeIntervalSince1970: 2_000_000_000)
+        let id = UUID()
+        context.insert(ScheduledMessage(id: id, deviceProfileID: "radio", threadID: "channel:2", text: "Check in", scheduledAt: date))
+        try context.save()
+        let message = PersistedMessage(deviceProfileID: "radio", kind: .channel, channelIndex: 2,
+                                       text: "History", senderTimestamp: date, isOutgoing: false)
+        context.insert(message)
+        try context.save()
+        #expect(throws: CocoaError.self) {
+            try AppBackupService.withRestoreContext(in: container) { isolated in
+                try AppBackupService.deleteForRestore(ScheduledMessage.self, in: isolated)
+                try AppBackupService.deleteForRestore(PersistedMessage.self, in: isolated)
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+        }
+        #expect(try ModelContext(container).fetchCount(FetchDescriptor<PersistedMessage>()) == 1)
+        #expect(try ModelContext(container).fetch(FetchDescriptor<ScheduledMessage>()).map(\.id) == [id])
+        let backup = try AppBackupService.makeDocument(from: context)
+        var contents = try #require(JSONSerialization.jsonObject(with: backup.data) as? [String: Any])
+        contents.removeValue(forKey: "settings") // Keep the test isolated from user preferences.
+        context.insert(ScheduledMessage(deviceProfileID: "radio", threadID: "channel:1", text: "Later edit", scheduledAt: date))
+        try context.save()
+        try AppBackupService.restore(JSONSerialization.data(withJSONObject: contents), into: context)
+        let fresh = ModelContext(container)
+        let restored = try fresh.fetch(FetchDescriptor<ScheduledMessage>())
+        #expect(restored.first?.deliveryState(at: date) == .restored)
+        #expect(try ScheduledMessage.due(in: fresh, profile: "radio", at: date).isEmpty)
+        #expect(!ScheduledMessageQueue(container: container).stillPending(
+            id: id, profile: "radio", threadID: "channel:2", fingerprint: nil, at: date))
+        #expect(restored.map(\.id) == [id])
+        #expect(restored.first?.text == "Check in")
+        #expect(restored.first?.scheduledAt == date)
+        #expect(restored.first?.threadID == "channel:2")
+        contents.removeValue(forKey: "scheduledMessages")
+        contents["version"] = 7
+        try AppBackupService.restore(JSONSerialization.data(withJSONObject: contents), into: context)
+        #expect(try context.fetchCount(FetchDescriptor<ScheduledMessage>()) == 0)
+    }
+
     @Test("garbage and empty data are refused")
     func garbageIsRefused() {
         #expect(throws: (any Error).self) { try AppBackupService.summary(for: Data()) }
         #expect(throws: (any Error).self) { try AppBackupService.summary(for: Data("not a backup".utf8)) }
         #expect(throws: (any Error).self) { try AppBackupService.summary(for: Data("{}".utf8)) }
+    }
+}
+
+@Suite("Incoming message persistence")
+@MainActor
+struct IncomingMessagePersistenceTests {
+    @Test("A failed incoming save retries without another message and clears the warning")
+    func retriesSave() async throws {
+        let container = try ModelContainer(for: PersistedMessage.self, MessageReaction.self,
+                                           configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        var attempts = 0
+        let center = MessagingCenter(modelContext: container.mainContext, saveIncomingChanges: { _ in
+            attempts += 1
+            if attempts == 1 { throw CocoaError(.fileWriteOutOfSpace) }
+        })
+        var failures: [Bool] = []
+        center.onMessageSaveFailureChanged = { failures.append($0) }
+        center.persistIncoming()
+        #expect(failures == [true])
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while attempts < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(attempts == 2)
+        #expect(failures == [true, false])
     }
 }
 

@@ -5,8 +5,8 @@
 //  Settings > About > Open Source Licenses. The MIT license requires its
 //  copyright and permission notice to be included with every copy of the
 //  software, and SwiftMesh ships MeshCore One's protocol library (MIT,
-//  Packages/MeshCore/LICENSE, copied here verbatim). It's the only
-//  third-party code in the app; the build-time documentation plugins
+//  Packages/MeshCore/LICENSE, copied here verbatim). The SMAZ dictionary
+//  and MeshCore Open reaction table notices are included below. The build-time documentation plugins
 //  don't ship.
 //
 
@@ -27,6 +27,26 @@ struct OpenSourceLicensesView: View {
                     .textSelection(.enabled)
             } header: {
                 Text(verbatim: "MeshCore (from MeshCore One)")
+            }
+            Section {
+                Link("Codec2 source", destination: URL(string: "https://github.com/drowe67/codec2/tree/183c19cc8931f77cb0c3048746284a867100d0e7")!)
+                if let url = Bundle.main.url(forResource: "Codec2Notices", withExtension: "txt"),
+                   let notice = try? String(contentsOf: url, encoding: .utf8) {
+                    DisclosureGroup("License text") {
+                        Text(verbatim: notice)
+                            .font(.footnote.monospaced())
+                            .textSelection(.enabled)
+                    }
+                }
+            } header: {
+                Text(verbatim: "Codec2 · LGPL 2.1 and Kiss FFT · BSD")
+            }
+            Section {
+                Text(verbatim: ChatCompression.notices)
+                    .font(.footnote.monospaced())
+                    .textSelection(.enabled)
+            } header: {
+                Text(verbatim: "SMAZ and reaction emoji table · MeshCore Open")
             }
         }
         .formStyle(.grouped)

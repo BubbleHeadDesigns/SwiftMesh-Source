@@ -13,8 +13,23 @@
 //
 
 import Foundation
+import Network
 
 enum TAKGatewaySettingsStore {
+    /// These fields are plaintext preferences. Accept bare endpoints only.
+    static func validHost(_ host: String) -> Bool {
+        guard !host.isEmpty, host.utf8.count <= 254 else { return false }
+        if host.contains(":") {
+            return !host.contains("%") && IPv6Address(host) != nil
+        }
+        let name = host.hasSuffix(".") ? host.dropLast() : host[...]
+        return !name.isEmpty && name.utf8.count <= 253 &&
+            name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { label in
+                (1...63).contains(label.count) && label.first != "-" && label.last != "-" &&
+                    label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
+            }
+    }
+
     private static var defaults: UserDefaults { .standard }
 
     static var isEnabled: Bool {

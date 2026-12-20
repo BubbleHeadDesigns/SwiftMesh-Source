@@ -30,6 +30,9 @@ enum RepeaterResolver {
         let latitude: Double?
         let longitude: Double?
         let lastHeard: Date
+        /// Known only from the MeshCore map (MeshCoreMapDirectory), not
+        /// from a contact or an advert this device heard.
+        var fromMap = false
 
         var hasPosition: Bool { latitude != nil && longitude != nil }
     }
@@ -59,12 +62,17 @@ enum RepeaterResolver {
         }
 
         /// Relaying nodes (repeaters, rooms) whose key starts with `prefixHex`.
+        /// Nodes from the MeshCore map are only offered when no contact or
+        /// heard node matches: those are known to be in range, the map's
+        /// are only nearby on paper.
         func relays(matching prefixHex: String) -> [Candidate] {
             let prefix = prefixHex.lowercased()
             guard prefix.count >= 2 else { return [] }
-            return (buckets[String(prefix.prefix(2))] ?? []).filter {
+            let all = (buckets[String(prefix.prefix(2))] ?? []).filter {
                 RepeaterResolver.isRelay($0.typeRawValue) && $0.keyHex.hasPrefix(prefix)
             }
+            let local = all.filter { !$0.fromMap }
+            return local.isEmpty ? all : local
         }
 
         /// Any node with exactly this key.
@@ -82,7 +90,14 @@ enum RepeaterResolver {
     /// Merges contacts and heard adverts by key. The contact's name wins
     /// (the person may have it as they want it); a position or newer
     /// last-heard time from either side is kept.
-    static func candidates(contacts: [PersistedContact], heard: [HeardNodeDirectory.Entry]) -> [Candidate] {
+    ///
+    /// `map` (MeshCoreMapDirectory) gives a position to a known node that
+    /// has none, and adds nodes known nowhere else, marked `fromMap`.
+    static func candidates(
+        contacts: [PersistedContact],
+        heard: [HeardNodeDirectory.Entry],
+        map: [MeshCoreMapDirectory.Entry] = []
+    ) -> [Candidate] {
         var byKey: [String: Candidate] = [:]
         for entry in heard {
             let key = entry.publicKeyHex.lowercased()
@@ -101,6 +116,23 @@ enum RepeaterResolver {
                 longitude: hasLocation ? contact.longitude : existing?.longitude,
                 lastHeard: max(contact.lastAdvertisement, existing?.lastHeard ?? .distantPast)
             )
+        }
+        for entry in map {
+            let key = entry.keyHex
+            if let existing = byKey[key] {
+                guard !existing.hasPosition else { continue }
+                byKey[key] = Candidate(
+                    keyHex: key, name: existing.name.isEmpty ? entry.name : existing.name,
+                    typeRawValue: existing.typeRawValue,
+                    latitude: entry.latitude, longitude: entry.longitude, lastHeard: existing.lastHeard
+                )
+            } else {
+                byKey[key] = Candidate(
+                    keyHex: key, name: entry.name, typeRawValue: entry.typeRawValue,
+                    latitude: entry.latitude, longitude: entry.longitude,
+                    lastHeard: entry.lastAdvert ?? .distantPast, fromMap: true
+                )
+            }
         }
         return Array(byKey.values)
     }
@@ -123,7 +155,10 @@ enum RepeaterResolver {
             if let chosen, let lat = chosen.latitude, let lon = chosen.longitude {
                 anchor = (lat, lon)
             }
-            hops.append(Hop(prefixHex: prefix, keyHex: chosen?.keyHex, name: chosen?.name, isCertain: matches.count == 1))
+            // A match found only on the MeshCore map is never certain: a
+            // repeater that isn't on the map could share the prefix.
+            hops.append(Hop(prefixHex: prefix, keyHex: chosen?.keyHex, name: chosen?.name,
+                            isCertain: matches.count == 1 && chosen?.fromMap != true))
         }
         return hops.reversed()
     }
@@ -173,7 +208,9 @@ final class RepeaterIndexCache {
         // ~740 ms of main thread in 8 s of chat scrolling. An edit that
         // keeps the count the same (a rename, a new position) is picked up
         // by the full check, at most a few seconds later.
-        let quickKey = "\(contacts.first?.deviceProfileID ?? "")|\(contacts.count)|\(directory.revision)"
+        let mapDirectory = MeshCoreMapDirectory.shared
+        let mapEntries = mapDirectory.activeEntries
+        let quickKey = "\(contacts.first?.deviceProfileID ?? "")|\(contacts.count)|\(directory.revision)|\(mapDirectory.revision)|\(mapEntries.count)"
         if let cached, quickKey == lastQuickKey, Date.now.timeIntervalSince(lastFullCheck) < Self.fullCheckInterval {
             return cached.index
         }
@@ -183,7 +220,7 @@ final class RepeaterIndexCache {
         let signature = "\(quickKey)|\(newestContact)"
         if let cached, cached.signature == signature { return cached.index }
         let index = RepeaterResolver.Index(
-            RepeaterResolver.candidates(contacts: contacts, heard: Array(directory.entries.values))
+            RepeaterResolver.candidates(contacts: contacts, heard: Array(directory.entries.values), map: mapEntries)
         )
         cached = (signature, index)
         labelMemo.removeAll(keepingCapacity: true)

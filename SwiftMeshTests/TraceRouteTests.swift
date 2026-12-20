@@ -20,12 +20,13 @@ struct TraceRouteTests {
         TraceInfo(tag: 1, authCode: 0, flags: 0, pathLength: UInt8(nodes.count), path: nodes)
     }
 
-    private func locate(_ hash: Data) -> TraceRoute.Point? {
-        switch hash {
+    private func locate(_ hash: Data, after _: TraceRoute.Point?) -> TraceRoute.Located? {
+        let point: TraceRoute.Point? = switch hash {
         case Data([0xAA]): hopA
         case Data([0xBB]): hopB
         default: nil
         }
+        return point.map { TraceRoute.Located(point: $0, isEstimated: false) }
     }
 
     @Test("each located hop becomes a segment carrying that hop's SNR")

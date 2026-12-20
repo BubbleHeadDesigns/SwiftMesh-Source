@@ -1,4 +1,4 @@
-// Modified 2026-12-20 by BubbleHead Designs for source distribution (synthetic test fixtures).
+// Modified 2026-12-20 by BubbleHead Designs for source distribution (synthetic coordinate and node prefix).
 //
 //  WardriveExportTests.swift
 //  SwiftMeshTests
@@ -43,7 +43,7 @@ struct WardriveExportTests {
         #expect(row[1] == "12.345674" && row[2] == "-123.456703")
         #expect(row[4] == "yes" && row[5] == "AB12CD34" && row[6] == "repeater")
         #expect(row[11] == "strong")
-        #expect(lines[2].contains(",no,,,") && lines[2].hasSuffix("no answer"))
+        #expect(lines[2].contains(",no,,,") && lines[2].hasSuffix("no answer,,"))
     }
 
     @Test func geoJSONPutsLongitudeFirst() throws {
@@ -74,5 +74,78 @@ struct WardriveExportTests {
         #expect(kml.contains("<styleUrl>#no-answer</styleUrl>"))
         // aabbggrr for the system green #34C759.
         #expect(WardriveExport.kmlColors[.strong] == "ff59c734")
+    }
+}
+
+extension WardriveExportTests {
+    @Test func previousSaveRecoveryAndClear() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = WardriveStore(deviceProfileID: "a", directory: dir)
+        let other = WardriveStore(deviceProfileID: "b", directory: dir)
+        #expect(try store.load().samples.isEmpty)
+        try store.save([answered])
+        try store.save([answered, drop])
+        try other.save([drop])
+        #expect(try store.load().samples == [answered, drop])
+        try Data("damaged".utf8).write(to: store.url())
+        let fallback = try store.load()
+        #expect(fallback.recovered)
+        #expect(fallback.samples == [answered])
+        #expect(throws: (any Error).self) { try store.save([drop]) }
+        #expect(try store.restorePrevious() == [answered])
+        #expect(try !store.load().recovered)
+        try store.save([answered, drop])
+        try store.clear()
+        #expect(try store.load().samples.isEmpty)
+        try Data("damaged".utf8).write(to: store.url())
+        #expect(throws: (any Error).self) { try store.load() }
+        #expect(try other.load().samples == [drop])
+    }
+
+    @Test func sessionsCountScansNotResponders() throws {
+        let session = UUID()
+        var first = answered
+        first.surveyID = session
+        first.scanID = UUID()
+        var second = first
+        second.id = UUID()
+        var missed = drop
+        missed.surveyID = session
+        missed.scanID = UUID()
+        let history = WardriveSurvey.summaries([first, second, missed, answered])
+        #expect(history.count == 2)
+        let survey = try #require(history.first { $0.id == session })
+        #expect(survey.scans == 2)
+        #expect(survey.drops == 1)
+        #expect(survey.responders == 1)
+        #expect(history.first { $0.id == nil }?.scans == nil)
+        #expect(WardriveExport.csv([first]).contains(session.uuidString))
+        #expect(WardriveExport.geoJSON([first]).contains(session.uuidString))
+    }
+
+    @Test func legacyHistoryWithoutGroupingKeys() throws {
+        let data = try JSONEncoder().encode([answered])
+        #expect(!String(decoding: data, as: UTF8.self).contains("surveyID"))
+        let restored = try JSONDecoder().decode([WardriveSample].self, from: data)
+        #expect(restored == [answered])
+        #expect(WardriveSurvey.summaries(restored).first?.scans == nil)
+    }
+
+    @Test func invalidSampleCannotEraseValidExport() throws {
+        let bad = WardriveSample(timestamp: .now, latitude: .infinity, longitude: 0, horizontalAccuracy: 1,
+                                 nodeKeyHex: nil, nodeType: nil, localSNR: .nan, localRSSI: nil,
+                                 remoteSNR: nil, noiseFloor: nil)
+        for format in WardriveExportFormat.allCases {
+            #expect(WardriveExport.render([bad, answered], as: format) == WardriveExport.render([answered], as: format))
+        }
+        #expect(!WardriveExport.kml([answered]).contains("<href>"))
+        let text = WardriveExport.render([answered, drop], as: .gpx)
+        let points = try GPXWaypointParser.parseDocument(Data(text.utf8)).trackPoints
+        #expect(points.count == 2)
+        #expect(points.first?.recordedAt == answered.timestamp)
+        #expect(points.first?.longitude == answered.longitude)
+        #expect(WardriveExportFile(samples: [answered], format: .csv).fileName != WardriveExportFile(samples: [drop], format: .csv).fileName)
     }
 }

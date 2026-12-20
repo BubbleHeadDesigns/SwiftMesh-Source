@@ -12,6 +12,9 @@ struct MessageBubbleView: View {
     @AppStorage("observedRepeaterIDByteCount") private var observedRepeaterIDByteCount = 2
     @AppStorage(LinkPreviewFetcher.loadsReceivedPreviewsKey) private var loadsReceivedPreviews = false
     let senderName: String?
+    var peerMedia: PeerMediaDownload? = nil
+    var mediaRadio: SelfInfo? = nil
+    var reactionPreview: String? = nil
     /// Pre-resolved, ready-to-display path hops (e.g. "KF4VE (318f) →
     /// N4RET (bf32)") — resolution needs the full contact list and thread
     /// context this view doesn't have, so ChatDetailView computes it and
@@ -250,18 +253,56 @@ struct MessageBubbleView: View {
     @ViewBuilder
     private var bubbleContent: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let photo {
-                #if canImport(UIKit)
-                Image(uiImage: photo).resizable().scaledToFit().frame(maxHeight: 220).cornerRadius(8)
-                    .accessibilityLabel("Photo message")
-                #elseif canImport(AppKit)
-                Image(nsImage: photo).resizable().scaledToFit().frame(maxHeight: 220).cornerRadius(8)
-                    .accessibilityLabel("Photo message")
-                #endif
+            if message.imageData != nil {
+                // Reserve the thumbnail space before decoding finishes, so loading
+                // a photo above the viewport doesn't move the reading position.
+                ZStack {
+                    if let photo {
+                        #if canImport(UIKit)
+                        Image(uiImage: photo).resizable().scaledToFit()
+                        #elseif canImport(AppKit)
+                        Image(nsImage: photo).resizable().scaledToFit()
+                        #endif
+                    } else {
+                        Image(systemName: "photo").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: 220)
+                .frame(height: 220)
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Photo message")
             }
-            if let report = MECPReport.parse(messageText: message.text, isChannel: message.kind == .channel) {
+            if let decoded = ChatCompression.display(message) {
+                Text(verbatim: decoded)
+                Label("Compressed text", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if let reactionPreview {
+                Text(verbatim: reactionPreview)
+            } else if let report = MECPReport.parse(messageText: message.text, isChannel: message.kind == .channel) {
                 MECPReportCard(report: report)
             } else if !message.text.isEmpty {
+                if message.kind != .room, let media = PeerMediaAnnouncement.parse(
+                    message.text, channelSender: message.kind == .channel && !message.isOutgoing
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        switch media {
+                        case let .image(format, width, height, bytes):
+                            Label("\(format) image · \(width) × \(height) · \(bytes) bytes", systemImage: "photo")
+                        case let .voice(seconds):
+                            Label("Voice clip · \(seconds) s", systemImage: "waveform")
+                        }
+                        if message.isOutgoing, message.kind == .direct, let peerMedia {
+                            MediaShareControls(sharing: peerMedia.sharing, messageID: message.id, radio: mediaRadio)
+                        } else if let peerMedia, let offer = PeerMediaOffer(message) {
+                            PeerMediaControls(download: peerMedia, offer: offer, radio: mediaRadio)
+                        } else {
+                            Text("Announcement only. SwiftMesh can’t fetch this attachment.")
+                        }
+                    }
+                    .font(.caption)
+                }
                 Text(cachedHighlightedText.characters.isEmpty ? AttributedString(message.text) : cachedHighlightedText)
             }
             if !cachedLinkConcerns.isEmpty {
@@ -492,7 +533,10 @@ struct MessageBubbleView: View {
             Label("Recipient acknowledged", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(onBubble(Color.accessibleSuccess))
         case .failed:
-            if let onRetry {
+            if message.kind == .direct, PeerMediaAnnouncement.parse(message.text, channelSender: false) != nil {
+                Label("Announcement unconfirmed", systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(Color.accessibleError)
+            } else if let onRetry {
                 Button(action: onRetry) {
                     Label("Send failed · Tap to resend", systemImage: "exclamationmark.circle.fill")
                 }
@@ -518,25 +562,32 @@ private struct LinkPreviewImage: View {
     @State private var failed = false
 
     var body: some View {
-        Group {
+        ZStack {
             if let image {
                 #if canImport(UIKit)
                 Image(uiImage: image).resizable().scaledToFit()
                 #elseif canImport(AppKit)
                 Image(nsImage: image).resizable().scaledToFit()
                 #endif
-            } else if !failed {
-                ProgressView().frame(maxWidth: .infinity, minHeight: 72)
+            } else if failed {
+                Image(systemName: "photo").accessibilityLabel("Preview unavailable")
+            } else {
+                ProgressView()
             }
         }
-        .frame(maxHeight: 220)
+        .frame(maxWidth: 220)
+        .frame(height: 160)
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .task(id: url) {
+            image = nil
+            failed = false
             guard let data = await LinkPreviewFetcher.fetchImageData(url) else {
+                guard !Task.isCancelled else { return }
                 failed = true
                 return
             }
             let decoded = await Task.detached(priority: .utility) { Self.downsample(data) }.value
+            guard !Task.isCancelled else { return }
             if let decoded { image = decoded } else { failed = true }
         }
     }

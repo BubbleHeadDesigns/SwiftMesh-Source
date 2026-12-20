@@ -9,6 +9,7 @@ import MeshCore
 @testable import SwiftMesh
 
 @Suite("Channel rename keeps private keys")
+@MainActor
 struct ChannelRenameSecretTests {
     @Test("a private (random) key is preserved across rename")
     func privateKeyPreserved() {

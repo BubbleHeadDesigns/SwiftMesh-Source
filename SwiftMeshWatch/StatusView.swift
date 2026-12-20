@@ -8,8 +8,16 @@
 
 import SwiftUI
 
+/// Watch-only preferences, stored on the watch.
+enum WatchSettings {
+    /// Off by default: when on, every message sent from the watch is
+    /// followed by a second one with the wearer's exact position.
+    static let sendLocationWithMessagesKey = "watchSendLocationWithMessages"
+}
+
 struct StatusView: View {
     @Environment(WatchConnectivityClient.self) private var client
+    @AppStorage(WatchSettings.sendLocationWithMessagesKey) private var sendLocationWithMessages = false
 
     var body: some View {
         NavigationStack {
@@ -33,6 +41,13 @@ struct StatusView: View {
                         systemImage: "antenna.radiowaves.left.and.right.slash",
                         description: Text("Open SwiftMesh on your iPhone and connect a node.")
                     )
+                }
+                Section {
+                    Toggle("Send Location with Messages", isOn: $sendLocationWithMessages)
+                } header: {
+                    Text("Settings")
+                } footer: {
+                    Text("Follows each message you send from the watch with your exact location. On a channel, everyone on it can see it.")
                 }
             }
             .navigationTitle("Status")

@@ -66,6 +66,7 @@ struct IncidentView: View {
             .keepsNavigationBarVisible()
             .formStyle(.grouped)
             .navigationTitle("Incident")
+            .connectionMenuToolbar()
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif

@@ -20,9 +20,25 @@ struct NodeDiscoveryView: View {
     @State private var sortOrder = DiscoverySort.signal
     @State private var savedContactIDs: Set<String> = []
 
-    private var results: [DiscoverResponse] {
+    @Query private var contacts: [PersistedContact]
+    @State private var locationReason = "discovery-" + UUID().uuidString
+
+    @State private var expiredFix: Date?
+
+    private func distances(from here: RouteOrigin?) -> [String: Double] {
+        guard let here else { return [:] }
+        let candidates = RepeaterResolver.candidates(
+            contacts: contacts.filter { $0.deviceProfileID == deviceProfileID },
+            heard: Array(HeardNodeDirectory.shared.entries.values))
+        return DiscoveryRanking.distances(candidates, here: here)
+    }
+
+    private func results(_ distances: [String: Double]) -> [DiscoverResponse] {
         diagnostics.discoveredNodes.sorted { lhs, rhs in
             switch sortOrder {
+            case .distance:
+                (distances[lhs.publicKey.hexString.lowercased()] ?? .infinity, lhs.publicKey.hexString)
+                    < (distances[rhs.publicKey.hexString.lowercased()] ?? .infinity, rhs.publicKey.hexString)
             case .signal:
                 lhs.snr > rhs.snr
             case .hops:
@@ -34,6 +50,10 @@ struct NodeDiscoveryView: View {
     }
 
     var body: some View {
+        let timestamp = sortOrder == .distance ? LocationManager.shared.currentFixTimestamp : nil
+        let here = timestamp != nil && timestamp != expiredFix ? RouteOrigin.current() : nil
+        let distances = distances(from: here)
+        let results = results(distances)
         List {
             Section {
                 Button(diagnostics.isDiscovering ? "Scanning..." : "Scan for Nodes") {
@@ -47,6 +67,12 @@ struct NodeDiscoveryView: View {
                     }
                 }
                 .pickerStyle(.segmented)
+                if sortOrder == .distance {
+                    Text(here == nil
+                         ? "Waiting for a recent position. Check location access."
+                         : "Estimates use saved or heard positions. Unknown and ambiguous matches appear last.")
+                        .font(.caption)
+                }
             } footer: {
                 Text("Discovery responses are only nodes that replied during this scan. It is not a complete map of the mesh.")
             }
@@ -60,16 +86,34 @@ struct NodeDiscoveryView: View {
             } else {
                 Section("Responses (\(results.count))") {
                     ForEach(results, id: \.publicKey) { node in
-                        discoveryRow(node)
+                        discoveryRow(node, meters: distances[node.publicKey.hexString.lowercased()])
                     }
                 }
             }
         }
         .navigationTitle("Discover Nodes")
+        .task(id: timestamp) {
+            // Expire rendered distances even when no new fix arrives.
+            guard let timestamp else { return }
+            let remaining = timestamp.timeIntervalSinceNow + RouteOrigin.maximumAge
+            if remaining > 0 {
+                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            }
+            if !Task.isCancelled { expiredFix = timestamp }
+        }
+        .onChange(of: sortOrder, initial: true) { _, order in
+            if order == .distance {
+                LocationManager.shared.requestAuthorization()
+                LocationManager.shared.startOriginUpdates(reason: locationReason)
+            } else {
+                LocationManager.shared.stopOriginUpdates(reason: locationReason)
+            }
+        }
+        .onDisappear { LocationManager.shared.stopOriginUpdates(reason: locationReason) }
     }
 
     @ViewBuilder
-    private func discoveryRow(_ node: DiscoverResponse) -> some View {
+    private func discoveryRow(_ node: DiscoverResponse, meters: Double?) -> some View {
         let key = node.publicKey.hexString
         let hasFullKey = node.publicKey.count == 32
         let isSaved = savedContactIDs.contains(key)
@@ -91,6 +135,14 @@ struct NodeDiscoveryView: View {
             }
             .font(.caption)
             .foregroundStyle(.secondary)
+
+            if sortOrder == .distance {
+                if let meters {
+                    Text("≈ \(meters / 1000, specifier: "%.2f") km")
+                } else {
+                    Text("Distance unknown")
+                }
+            }
 
             if hasFullKey {
                 Button(isSaved ? "Saved to Contacts" : "Save as Contact") {
@@ -148,6 +200,7 @@ private enum DiscoverySort: String, CaseIterable, Identifiable {
     case signal
     case hops
     case identifier
+    case distance
 
     var id: String { rawValue }
     var title: String {
@@ -155,6 +208,7 @@ private enum DiscoverySort: String, CaseIterable, Identifiable {
         case .signal: "Signal"
         case .hops: "Hops"
         case .identifier: "ID"
+        case .distance: "Distance"
         }
     }
 }

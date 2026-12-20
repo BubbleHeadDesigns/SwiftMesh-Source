@@ -1,111 +1,124 @@
-//
-//  MeshAnalyzerChatView.swift
-//  SwiftMesh
-//
-//  A real back-and-forth conversation about retained mesh diagnostics —
-//  distinct from Settings > Mesh Analysis's "Analyze Mesh Health" button
-//  (a single canned report) and from Siri's "Ask About Mesh" (answers one
-//  question at a time, with no memory between separate Siri invocations).
-//  This view drives MeshLogAnalysisService.converse(_:), which keeps the
-//  same on-device LanguageModelSession across every message in the chat,
-//  so a follow-up question genuinely has the prior exchange as context.
-//
-
 import SwiftUI
 
-private struct ChatMessage: Identifiable {
+private struct AnalyzerTurn: Identifiable {
     let id = UUID()
-    let text: String
-    let isFromUser: Bool
+    let question: String
+    let topic: MeshAnalyzerConversation.Topic?
+    var reply: MeshAnalyzerConversation.Reply?
 }
 
 struct MeshAnalyzerChatView: View {
-    @State private var messages: [ChatMessage] = []
+    @AppStorage(MeshLogStorage.siriAnalysisEnabledKey) private var enabled = false
+    @State private var conversation = MeshAnalyzerConversation()
+    @State private var turns: [AnalyzerTurn] = []
     @State private var draft = ""
-    @State private var isWaitingForReply = false
+    @State private var showingEvidence = false
     @FocusState private var composerFocused: Bool
+
+    private var pending: AnalyzerTurn? {
+        guard let last = turns.last, last.reply == nil else { return nil }
+        return last
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            if messages.isEmpty {
-                ContentUnavailableView(
-                    "Ask About Your Mesh",
-                    systemImage: "bubble.left.and.bubble.right",
-                    description: Text("Ask questions about your retained diagnostics logs — connection history, errors, signal quality, known contacts. Follow-up questions keep the context of this conversation.")
-                )
-                .frame(maxHeight: .infinity)
+            if enabled {
+                transcript
+                Divider()
+                composer
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 10) {
-                            ForEach(messages) { message in
-                                bubble(message)
-                            }
-                            if isWaitingForReply {
-                                HStack(spacing: 6) {
-                                    ProgressView().controlSize(.small)
-                                    Text("Thinking…").font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .padding()
-                    }
-                    .onChange(of: messages.count) { _, _ in
-                        if let last = messages.last {
-                            withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
-                        }
-                    }
-                }
+                ContentUnavailableView("Mesh analysis is off", systemImage: "sparkles",
+                    description: Text("Enable Siri and on-device analysis in Settings to use Mesh Analyzer."))
             }
-
-            Divider()
-
-            HStack(spacing: 8) {
-                TextField("Ask about your mesh…", text: $draft, axis: .vertical)
-                    .textFieldStyle(.roundedBorder)
-                    .focused($composerFocused)
-                    .onSubmit(send)
-                Button(action: send) {
-                    Image(systemName: "arrow.up.circle.fill").font(.title2)
-                }
-                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isWaitingForReply)
-            }
-            .padding(12)
         }
         .navigationTitle("Mesh Analyzer")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("New Conversation", systemImage: "arrow.clockwise") {
-                    Task { await MeshLogAnalysisService.shared.resetConversation() }
-                    messages.removeAll()
-                }
-                .disabled(messages.isEmpty)
+                Button("New Conversation", systemImage: "arrow.clockwise", action: reset)
+                    .disabled(turns.isEmpty && draft.isEmpty)
+            }
+        }
+        .task(id: pending?.id) {
+            guard let turn = pending else { return }
+            let reply = await conversation.reply(to: turn.question, topic: turn.topic)
+            guard !Task.isCancelled, turns.last?.id == turn.id else { return }
+            guard enabled, let reply else { reset(); return }
+            turns[turns.count - 1].reply = reply
+        }
+        .onChange(of: enabled) { if !enabled { reset() } }
+        .onDisappear(perform: reset)
+    }
+
+    private var transcript: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    if turns.isEmpty {
+                        Text("Check your mesh").font(.title2.bold())
+                        Text("Choose a topic or ask a question. SwiftMesh uses local diagnostic counts and signal readings. Apple Intelligence can explain them on this device.")
+                        Text("Without an AI answer, you’ll see the recorded figures.").foregroundStyle(.secondary)
+                    } else if let evidence = turns.first?.reply?.evidence {
+                        DisclosureGroup(isExpanded: $showingEvidence) {
+                            Text(evidence.text).font(.callout).textSelection(.enabled)
+                            Text("Start a new conversation to refresh. Contacts may appear on multiple radios.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } label: {
+                            Text("Evidence · \(evidence.capturedAt.formatted(date: .abbreviated, time: .shortened))")
+                        }
+                    }
+                    ForEach(turns) { turn in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(turn.question).font(.headline)
+                            if let reply = turn.reply {
+                                Text(reply.usedModel ? "Apple Intelligence · Check against evidence" : "Local statistics")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                Text(reply.text).textSelection(.enabled)
+                            } else {
+                                ProgressView("Checking local diagnostics…")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 14))
+                    }
+                    ForEach(MeshAnalyzerConversation.Topic.allCases, id: \.rawValue) { topic in
+                        Button(LocalizedStringKey(topic.rawValue)) { ask(topic.question, topic: topic) }
+                            .buttonStyle(.bordered)
+                            .disabled(pending != nil)
+                    }
+                }.padding()
+            }
+            .onChange(of: turns.count) {
+                if let last = turns.last { proxy.scrollTo(last.id, anchor: .top) }
             }
         }
     }
 
-    private func bubble(_ message: ChatMessage) -> some View {
-        HStack {
-            if message.isFromUser { Spacer(minLength: 40) }
-            Text(message.text)
-                .font(.subheadline)
-                .padding(10)
-                .background(message.isFromUser ? Color.accentColor : Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
-                .foregroundStyle(message.isFromUser ? .white : .primary)
-            if !message.isFromUser { Spacer(minLength: 40) }
-        }
+    private var composer: some View {
+        HStack(spacing: 8) {
+            TextField("Ask about your mesh…", text: $draft, axis: .vertical)
+                .textFieldStyle(.roundedBorder)
+                .lineLimit(1...4)
+                .focused($composerFocused)
+                .onSubmit { ask(draft) }
+            Button("Ask", systemImage: "arrow.up.circle.fill") { ask(draft) }
+                .labelStyle(.iconOnly).font(.title2)
+                .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pending != nil)
+        }.padding(12)
     }
 
-    private func send() {
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+    private func ask(_ question: String, topic: MeshAnalyzerConversation.Topic? = nil) {
+        let text = question.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard enabled, pending == nil, !text.isEmpty else { return }
+        if topic == nil { draft = "" }
+        composerFocused = false
+        turns.append(AnalyzerTurn(question: text, topic: topic))
+    }
+
+    private func reset() {
+        conversation = MeshAnalyzerConversation()
+        turns.removeAll()
         draft = ""
-        messages.append(ChatMessage(text: text, isFromUser: true))
-        isWaitingForReply = true
-        Task {
-            let reply = await MeshLogAnalysisService.shared.converse(text)
-            messages.append(ChatMessage(text: reply, isFromUser: false))
-            isWaitingForReply = false
-        }
+        showingEvidence = false
     }
 }

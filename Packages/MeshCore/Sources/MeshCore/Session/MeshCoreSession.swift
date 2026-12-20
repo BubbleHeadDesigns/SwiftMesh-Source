@@ -113,6 +113,22 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
   }
 
   private var isRunning = false
+  private var acceptingDeliveries = false
+  var deliveries: [UUID: MessageDelivery] = [:]
+
+  private func interruptDeliveries() {
+    acceptingDeliveries = false
+    for delivery in deliveries.values { delivery.waiter?.finish() }
+    deliveries.removeAll()
+  }
+
+  func beginDelivery() throws -> UUID {
+    guard isRunning, acceptingDeliveries else { throw MeshTransportError.notConnected }
+    let id = UUID()
+    deliveries[id] = MessageDelivery()
+    return id
+  }
+
   private var receiveTask: Task<Void, Never>?
   private var autoMessageFetchTask: Task<Void, Never>?
   private var autoMessageDrainTask: Task<Void, Never>?
@@ -124,6 +140,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
   var inFlightGetMessage: Task<MessageResult, Error>?
   var telemetryPushTasks: [Data: Task<Void, Never>] = [:]
   var telemetryRenewalTasks: [Data: Task<Void, Never>] = [:]
+  var telemetryLeases: [Data: TelemetrySubscription] = [:]
   var telemetrySubscriptionKeys: [Data: Data] = [:]
   private var telemetryFailureContinuations: [UUID: AsyncStream<TelemetrySubscriptionFailure>.Continuation] = [:]
 
@@ -248,6 +265,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
       throw error
     }
     isRunning = true
+    acceptingDeliveries = true
     updateConnectionState(.connected)
 
     // Start receiving data with weak self to prevent retain cycle
@@ -264,6 +282,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
       // Unwind the half-started session so a retry start() runs the full
       // handshake instead of hitting the isRunning guard and no-opping.
       logger.warning("appStart failed: \(error.localizedDescription)")
+      interruptDeliveries()
       isRunning = false
       receiveTask?.cancel()
       receiveTask = nil
@@ -294,6 +313,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
   static let signedPlainTextType: UInt8 = 2
 
   public func stop(disconnectTransport: Bool = true) async {
+    interruptDeliveries()
     logger.info("Stopping MeshCore session...")
     // Best-effort unsubscribes, bounded in total. Each one is a LoRa round
     // trip with retries (up to the 40 s default budget), so an unreachable
@@ -313,6 +333,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
     telemetryPushTasks.removeAll()
     telemetryRenewalTasks.removeAll()
     telemetrySubscriptionKeys.removeAll()
+    telemetryLeases.removeAll()
     isRunning = false
     stopAutoMessageFetching()
     autoContactRefreshTask?.cancel()
@@ -590,6 +611,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
     // failed-start unwind the session has already published its terminal state
     // (.disconnected or .failed); a late .disconnected here would overwrite it.
     guard isRunning else { return }
+    interruptDeliveries()
     await dispatcher.dispatch(.connectionStateChanged(.disconnected))
     updateConnectionState(.disconnected)
     isRunning = false
@@ -648,6 +670,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
     }
 
     trackContactChanges(event: event)
+    recordMessageAck(event)
     await dispatcher.dispatch(event)
   }
 
@@ -683,6 +706,7 @@ public actor MeshCoreSession: MeshCoreSessionProtocol {
   ///
   /// For tests only — use to verify subscriber behavior without crafting wire bytes.
   func dispatchForTesting(_ event: MeshEvent) async {
+    recordMessageAck(event)
     await dispatcher.dispatch(event)
   }
 

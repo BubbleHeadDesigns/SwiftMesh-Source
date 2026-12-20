@@ -25,7 +25,21 @@ struct LineOfSightSample: Identifiable {
     var isObstructed: Bool { clearanceMeters < 0 }
 }
 
+/// Retained only by the analysis sheet. An offline recalculation has no fetch path.
+struct TerrainProfile {
+    let from: CLLocationCoordinate2D
+    let to: CLLocationCoordinate2D
+    let elevations: [Double]
+    let fetchedAt: Date
+
+    func matches(_ a: CLLocationCoordinate2D, _ b: CLLocationCoordinate2D) -> Bool {
+        from.latitude == a.latitude && from.longitude == a.longitude &&
+            to.latitude == b.latitude && to.longitude == b.longitude
+    }
+}
+
 struct LineOfSightResult {
+    let terrain: TerrainProfile
     let samples: [LineOfSightSample]
     var isClear: Bool { !samples.contains { $0.isObstructed } }
     var worstClearanceMeters: Double { samples.map(\.clearanceMeters).min() ?? 0 }
@@ -34,6 +48,7 @@ struct LineOfSightResult {
 enum LineOfSightError: Error {
     case elevationFetchFailed
     case insufficientSamples
+    case invalidParameters
 }
 
 enum LineOfSightCalculator {
@@ -47,16 +62,32 @@ enum LineOfSightCalculator {
         frequencyMHz: Double,
         txHeightM: Double,
         rxHeightM: Double,
-        sampleCount: Int = 32
+        sampleCount: Int = 32, session: URLSession = .shared
     ) async throws -> LineOfSightResult {
         // Below this, `fraction = i / (sampleCount - 1)` divides by zero.
         guard sampleCount >= 2 else { throw LineOfSightError.insufficientSamples }
-        let totalDistance = GeoMath.distanceMeters(tx, rx)
+        guard sampleCount <= 100, CLLocationCoordinate2DIsValid(tx), CLLocationCoordinate2DIsValid(rx),
+              valid(frequencyMHz, txHeightM, rxHeightM) else { throw LineOfSightError.invalidParameters }
         let points = (0..<sampleCount).map { i -> CLLocationCoordinate2D in
             GeoMath.intermediatePoint(tx, rx, fraction: Double(i) / Double(sampleCount - 1))
         }
-        let elevations = try await fetchElevations(points)
+        let elevations = try await fetchElevations(points, session: session)
         guard elevations.count == points.count else { throw LineOfSightError.elevationFetchFailed }
+        let terrain = TerrainProfile(from: tx, to: rx, elevations: elevations, fetchedAt: .now)
+        return try recalculate(terrain, frequencyMHz: frequencyMHz, txHeightM: txHeightM, rxHeightM: rxHeightM)
+    }
+
+    private static func valid(_ frequency: Double, _ tx: Double, _ rx: Double) -> Bool {
+        frequency.isFinite && frequency > 0 && tx.isFinite && rx.isFinite && tx >= 0 && rx >= 0
+    }
+
+    static func recalculate(_ terrain: TerrainProfile, frequencyMHz: Double,
+                            txHeightM: Double, rxHeightM: Double) throws -> LineOfSightResult {
+        let elevations = terrain.elevations
+        let sampleCount = elevations.count
+        guard sampleCount >= 2, elevations.allSatisfy(\.isFinite),
+              valid(frequencyMHz, txHeightM, rxHeightM) else { throw LineOfSightError.invalidParameters }
+        let totalDistance = GeoMath.distanceMeters(terrain.from, terrain.to)
 
         let txElevation = elevations.first ?? 0
         let rxElevation = elevations.last ?? 0
@@ -91,10 +122,10 @@ enum LineOfSightCalculator {
                 fresnelRadiusMeters: fresnelRadius
             ))
         }
-        return LineOfSightResult(samples: samples)
+        return LineOfSightResult(terrain: terrain, samples: samples)
     }
 
-    private static func fetchElevations(_ points: [CLLocationCoordinate2D]) async throws -> [Double] {
+    private static func fetchElevations(_ points: [CLLocationCoordinate2D], session: URLSession) async throws -> [Double] {
         let lats = points.map { String(format: "%.6f", $0.latitude) }.joined(separator: ",")
         let lons = points.map { String(format: "%.6f", $0.longitude) }.joined(separator: ",")
         guard var components = URLComponents(string: "https://api.open-meteo.com/v1/elevation") else {
@@ -103,7 +134,7 @@ enum LineOfSightCalculator {
         components.queryItems = [URLQueryItem(name: "latitude", value: lats), URLQueryItem(name: "longitude", value: lons)]
         guard let url = components.url else { throw LineOfSightError.elevationFetchFailed }
 
-        let (data, response) = try await URLSession.shared.data(from: url)
+        let (data, response) = try await session.data(from: url)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
             throw LineOfSightError.elevationFetchFailed
         }

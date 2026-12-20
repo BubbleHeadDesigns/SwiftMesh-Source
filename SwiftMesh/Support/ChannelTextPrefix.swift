@@ -13,11 +13,23 @@ import Foundation
 enum ChannelTextPrefix {
     /// Sender and body, or nil when the text has no "name: " prefix.
     static func split(_ text: String) -> (sender: String, body: String)? {
+        guard let parts = wireParts(text) else { return nil }
+        return (parts.sender.trimmingCharacters(in: .whitespaces),
+                parts.body.trimmingCharacters(in: .whitespaces))
+    }
+
+    /// References depend on exact whitespace on both sides of the separator.
+    static func wireParts(_ text: String) -> (sender: String, body: String)? {
         guard let separator = text.range(of: ": ") else { return nil }
-        let sender = text[..<separator.lowerBound].trimmingCharacters(in: .whitespaces)
-        let body = text[separator.upperBound...].trimmingCharacters(in: .whitespaces)
-        guard !sender.isEmpty, !sender.contains("\n") else { return nil }
-        return (sender, body)
+        let sender = String(text[..<separator.lowerBound])
+        guard !sender.trimmingCharacters(in: .whitespaces).isEmpty,
+              !sender.contains(where: \.isNewline) else { return nil }
+        return (sender, String(text[separator.upperBound...]))
+    }
+
+    static func validMentionName(_ name: String) -> Bool {
+        !name.trimmingCharacters(in: .whitespaces).isEmpty &&
+            !name.contains(where: { $0.isNewline || $0 == "[" || $0 == "]" })
     }
 
     /// The text without its sender prefix, or the text unchanged.

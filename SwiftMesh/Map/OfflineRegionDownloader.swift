@@ -89,26 +89,35 @@ final class MBTilesWriter {
         for (key, value) in metadata {
             sqlite3_bind_text(statement, 1, key, -1, Self.transient)
             sqlite3_bind_text(statement, 2, value, -1, Self.transient)
-            sqlite3_step(statement)
+            guard sqlite3_step(statement) == SQLITE_DONE else {
+                sqlite3_finalize(statement)
+                close()
+                return nil
+            }
             sqlite3_reset(statement)
         }
         sqlite3_finalize(statement)
         guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO tiles VALUES (?, ?, ?, ?)", -1, &insert, nil) == SQLITE_OK else { close(); return nil }
-        sqlite3_exec(db, "BEGIN", nil, nil, nil)
+        guard sqlite3_exec(db, "BEGIN", nil, nil, nil) == SQLITE_OK else { close(); return nil }
     }
 
-    func addTile(zoom: Int, x: Int, y: Int, data: Data) {
+    @discardableResult
+    func addTile(zoom: Int, x: Int, y: Int, data: Data) -> Bool {
+        guard let insert, !data.isEmpty, data.count <= Int32.max, (0...30).contains(zoom),
+              (0..<(1 << zoom)).contains(x), (0..<(1 << zoom)).contains(y) else { return false }
+        defer { sqlite3_reset(insert); sqlite3_clear_bindings(insert) }
         sqlite3_bind_int(insert, 1, Int32(zoom))
         sqlite3_bind_int(insert, 2, Int32(x))
         sqlite3_bind_int(insert, 3, Int32(TileMath.tmsRow(y: y, zoom: zoom)))
-        _ = data.withUnsafeBytes { sqlite3_bind_blob(insert, 4, $0.baseAddress, Int32(data.count), Self.transient) }
-        sqlite3_step(insert)
-        sqlite3_reset(insert)
+        let bound = data.withUnsafeBytes { sqlite3_bind_blob(insert, 4, $0.baseAddress, Int32(data.count), Self.transient) }
+        return bound == SQLITE_OK && sqlite3_step(insert) == SQLITE_DONE
     }
 
-    func finish() {
-        sqlite3_exec(db, "COMMIT", nil, nil, nil)
-        close()
+    @discardableResult
+    func finish() -> Bool {
+        defer { close() }
+        guard let db else { return false }
+        return sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK
     }
 
     private func close() {
@@ -160,7 +169,8 @@ final class OfflineRegionDownloader {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let safeName = name.replacingOccurrences(of: "/", with: "-").trimmingCharacters(in: .whitespaces)
         let destination = directory.appendingPathComponent(safeName.isEmpty ? "Offline Area" : safeName).appendingPathExtension("mbtiles")
-        let partial = destination.appendingPathExtension("partial")
+        let partial = directory.appendingPathComponent(".\(UUID()).partial")
+        defer { try? FileManager.default.removeItem(at: partial) }
         let center = region.center, span = region.span
         let bounds = (west: center.longitude - span.longitudeDelta / 2, south: center.latitude - span.latitudeDelta / 2,
                       east: center.longitude + span.longitudeDelta / 2, north: center.latitude + span.latitudeDelta / 2)
@@ -179,25 +189,23 @@ final class OfflineRegionDownloader {
             }
             while let (zoom, x, y, data) = await group.next() {
                 if Task.isCancelled { group.cancelAll(); break }
-                if let data { writer.addTile(zoom: zoom, x: x, y: y, data: data); completed += 1 } else { failed += 1 }
+                if let data, writer.addTile(zoom: zoom, x: x, y: y, data: data) {
+                    completed += 1
+                } else { failed += 1 }
                 if let (zoom, x, y) = iterator.next() {
                     group.addTask { await (zoom, x, y, Self.fetch(template: template, zoom: zoom, x: x, y: y, session: session)) }
                 }
             }
         }
-        writer.finish()
-        guard !Task.isCancelled, completed > 0 else {
-            try? FileManager.default.removeItem(at: partial)
-            return nil
-        }
-        try? FileManager.default.removeItem(at: destination)
+        guard writer.finish(), !Task.isCancelled, completed > 0 else { return nil }
+        // A partial refresh must not destroy a previously usable pack.
+        let target = failed > 0 && FileManager.default.fileExists(atPath: destination.path)
+            ? directory.appendingPathComponent("\(destination.deletingPathExtension().lastPathComponent) (partial \(UUID().uuidString.prefix(8))).mbtiles")
+            : destination
         do {
-            try FileManager.default.moveItem(at: partial, to: destination)
-        } catch {
-            try? FileManager.default.removeItem(at: partial)
-            return nil
-        }
-        return destination
+            try OfflinePack.publish(partial, to: target)
+            return target
+        } catch { return nil }
     }
 
     private static let session: URLSession = {

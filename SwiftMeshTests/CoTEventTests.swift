@@ -4,6 +4,7 @@
 //
 
 import Testing
+import SwiftData
 import Foundation
 @testable import SwiftMesh
 
@@ -121,5 +122,87 @@ struct CoTEventTests {
         #expect(xml.contains("<detail>"))
         #expect(xml.contains("</detail>"))
         #expect(xml.contains("</event>"))
+    }
+}
+
+extension CoTEventTests {
+    @Test("TAK endpoints accept bare addresses and exclude URLs and embedded credentials")
+    func gatewayHosts() {
+        for host in ["239.2.3.1", "test.example.", "tak-1.local", "::1", "2001:db8::2"] {
+            #expect(TAKGatewaySettingsStore.validHost(host))
+        }
+        for host in ["", "bad host", "a..b", "name@host", "name:secret@host", "https://host",
+                     "host:8087", "host/path", "host?key=value", "host#token", "host\n"] {
+            #expect(!TAKGatewaySettingsStore.validHost(host))
+        }
+    }
+
+    @MainActor
+    @Test("TAK markers and incident positions use the older clock and expire at 24 hours")
+    func positionAge() {
+        let now = Date.now
+        let recent = now.addingTimeInterval(-60)
+        let contact = PersistedContact(
+            id: "fixture", deviceProfileID: "fixture", publicKeyHex: "abcd", typeRawValue: 1,
+            flagsRawValue: 0, advertisedName: "Test", lastAdvertisement: now.addingTimeInterval(60),
+            lastModified: recent, latitude: 0, longitude: 12, outPathLength: 0, outPathHex: "")
+        #expect(TAKGatewayService.positionTime(for: contact, now: now) == recent)
+        contact.lastModified = now.addingTimeInterval(60)
+        #expect(TAKGatewayService.positionTime(for: contact, now: now) == nil)
+        contact.lastModified = now
+        contact.lastAdvertisement = now.addingTimeInterval(-86400)
+        #expect(TAKGatewayService.positionTime(for: contact, now: now) == nil)
+        contact.lastAdvertisement = recent
+        contact.isBlocked = true
+        #expect(TAKGatewayService.positionTime(for: contact, now: now) == nil)
+        contact.isBlocked = false
+        for (lat, lon) in [(0.0, 0.0), (91, 1), (1, -181), (.nan, 2)] {
+            contact.latitude = lat
+            contact.longitude = lon
+            #expect(TAKGatewayService.positionTime(for: contact, now: now) == nil)
+        }
+    }
+}
+
+extension CoTEventTests {
+    @Test("Synthetic TAK incident suppresses drills and matches a fresh position only on its profile")
+    @MainActor
+    func incidentRelay() throws {
+        let store = try ModelContainer(for: PersistedContact.self,
+                                       configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+        let context = store.mainContext
+        let incident = MECPIncident(id: "local-id", deviceProfileID: "a", threadID: "dm", senderKey: "ab",
+                                    senderDisplayName: "Fixture", severityRawValue: 0, codesText: "D01 M01", freetext: "")
+        func event() -> String? { TAKGatewayService.incidentXML(for: incident, in: context) }
+        #expect(event() == nil)
+        incident.isResolved = true
+        #expect(event() == nil)
+        incident.isResolved = false
+        incident.codesText = "R01 M01"
+        #expect(event() == nil)
+        incident.codesText = "M01"
+        let contact = PersistedContact(
+            id: "one", deviceProfileID: "b", publicKeyHex: "abcd", typeRawValue: 1,
+            flagsRawValue: 0, advertisedName: "Test", lastAdvertisement: .now,
+            lastModified: .now, latitude: 48, longitude: 12, outPathLength: 0, outPathHex: "")
+        context.insert(contact)
+        try context.save()
+        #expect(try #require(event()).contains(#"lat="0.0000000""#))
+        contact.deviceProfileID = "a"
+        try context.save()
+        let alert = try #require(event())
+        #expect(alert.contains(#"lat="48.0000000""#))
+        #expect(alert.contains(#"alert="true""#))
+        #expect(!alert.contains("local-id"))
+        contact.isBlocked = true
+        #expect(try #require(event()).contains(#"lat="0.0000000""#))
+        contact.isBlocked = false
+        contact.lastAdvertisement = .now.addingTimeInterval(-90000)
+        incident.isResolved = true
+        let cancel = try #require(event())
+        #expect(cancel.contains(#"alert="false""#))
+        #expect(cancel.contains(#"lat="0.0000000""#))
+        let uid = try #require(alert.components(separatedBy: "uid=\"").dropFirst().first?.split(separator: "\"").first)
+        #expect(cancel.contains("uid=\"\(uid)\""))
     }
 }
